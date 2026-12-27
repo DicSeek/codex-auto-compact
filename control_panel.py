@@ -215,7 +215,7 @@ class Panel:
             self.settings_invalid = True
             self.error = "设置文件无法读取。请打开设置，确认并保存后再启动。"
             autostart = False
-        root.title(TITLE)
+        root.title(f"{TITLE}  v{ac.VERSION}")
         root.configure(bg=PAPER)
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.report_callback_exception = self.callback_error

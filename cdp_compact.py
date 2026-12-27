@@ -303,8 +303,15 @@ _SURFACE = r"""
       const marks = [...root.querySelectorAll('[data-above-composer-conversation-id]')]
         .filter(m => m.closest('[data-codex-composer-root]') === root && !inputs[0].contains(m));
       if (marks.length) {
-        if (marks.length !== 1 || !visible(marks[0])) return null;
-        id = marks[0].getAttribute('data-above-composer-conversation-id');
+        if (marks.length !== 1) return null;
+        const mark = marks[0];
+        // Codex hides the empty portal (empty:hidden) on idle and interrupted threads.
+        // Only its direct owner, the one visible thread composer, supplies this ID.
+        const emptyPortal = mark.parentElement === root && root.getAttribute('data-composer-placement') === 'thread' &&
+          mark.matches('[data-above-composer-portal="true"]:empty') && getComputedStyle(mark).display === 'none' &&
+          !mark.closest('[hidden],[inert],[aria-hidden="true"]');
+        if (!visible(mark) && !emptyPortal) return null;
+        id = mark.getAttribute('data-above-composer-conversation-id');
         if (!uuid.test(id) || (root.hasAttribute('data-composer-placement') &&
             root.getAttribute('data-composer-placement') !== 'thread')) return null;
       } else if (root.getAttribute('data-composer-placement') === 'thread' && !raw.startsWith('/local/')) {

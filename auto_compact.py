@@ -22,6 +22,7 @@ from queue import Empty
 import cdp_compact
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+VERSION = "1.0.0"
 CODEX_DIR = os.path.abspath(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"))
 SESSIONS = os.path.join(CODEX_DIR, "sessions")
 STATE_FILE = os.path.join(HERE, "state.json")
@@ -153,6 +154,9 @@ def file_thread_id(path):
 
 def clear_cycle(st):
     # 即使有人提前接手，当前压缩窗口已经发出的停止操作也不能再执行一次。
+    # 确认压缩后，切回原会话只为完成上一次接续，不占用下一次达标时的切换机会。
+    if st["resume_stage"] in ("resuming", "sent") and st["compacted"] == st["resume_window"] + 1:
+        st["cdp_switch_port"] = 0
     st.update(resume_stage="", resume_turn="", resume_at=0.0, resume_window=0, resume_title="",
               next_try_at=0.0, blocked_note="", last_failure="", switch_at=0.0)
 
@@ -475,6 +479,10 @@ def load_states():
         if file_thread_id(path) and saved.get("thread_id") != file_thread_id(path):
             continue
         st.update({k: saved[k] for k in st if k in saved and k != "path"})
+        # 旧缓存可能保留已确认接续的回切标记。只修复新窗口尚无计数或待办的确定情形。
+        if (st["resume_confirmed"] and st["compacted"] and not st["resume_stage"] and not turn_count(st)
+                and not st["limit_hit"] and not st["switch_at"] and not st["blocked_note"] and not st["last_failure"]):
+            st["cdp_switch_port"] = 0
         if "stop_used" not in saved and st["resume_turn"] and st["resume_window"] == st["compacted"]:
             # 旧版已中断或结果待核对，升级后也只允许在下一次真实压缩后再次中断。
             st["stop_used"] = True
@@ -1275,7 +1283,9 @@ def scan_once(states, cfg, names=None, act=True, persist=False, cancel=None, ret
         # 短暂保留当前交接的窗口。草稿、标题重复等长期阻塞不能拖住其他会话。
         if any(s["resume_stage"] in ("stopping", "sent") or (s["resume_stage"] in ("compacting", "resuming")
                and s["blocked_note"] in ("", "OPENING-THREAD", "USER-ACTIVE", "NO-MENU"))
-               or (s["resume_stage"] == "confirming" and s["blocked_note"]) for s in active.values()):
+               or (s["resume_stage"] == "confirming" and (s["blocked_note"] or s["resume_title"].startswith("cdp:")))
+               for s in active.values()):
+            # 不让其它达标会话在直连压缩期间切走窗口，避免完成时还要再切回来。
             ready = [s for s in ready if s["resume_stage"]]
         # 旧预筛会排除所有后台会话，启用自动切换时逐个核验并串行调度。
         skipped = {} if switching or cfg.trigger == "cdp" else offscreen_reasons(ready, names)
@@ -1638,7 +1648,7 @@ def run_monitor(args, on_scan=None, cancel=None, refresh=None, retry_requests=No
             st["dry_logged"] = False
     log(f"START threshold={args.threshold} hard-cap={args.hard_cap} trigger={args.trigger} cdp_port={args.cdp_port} "
         f"poll={args.poll:g}s idle={args.idle_seconds:g}s dry_run={args.dry_run} resume={args.resume_after_compact} "
-        f"switch={auto_switch(args)} mouse_move={args.allow_mouse_move} threads={args.threads or 'all'}")
+        f"switch={auto_switch(args)} mouse_move={args.allow_mouse_move} threads={args.threads or 'all'} version={VERSION}")
     if not args.once and args.trigger != "none" and not args.dry_run:
         mode = "允许切到已显示目标会话的窗口" if args.allow_keys else "请将目标会话保持在 Codex 前台"
         if auto_switch(args):

@@ -255,7 +255,7 @@ class WindowsTests(IsolatedMonitor):
         return result.stdout
 
     def test_install_in_redirected_folder_is_idempotent_and_preserves_an_unrelated_link(self):
-        desktop = self.root / "我的桌面 & test"
+        desktop = self.root / "我的桌面 & test [links] 🧭"
         desktop.mkdir()
         command = self.ps + ["-File", "install_shortcut.ps1", "-Desktop", str(desktop)]
         self.run_cmd(command + ["-ConsoleOnly"])
@@ -264,20 +264,23 @@ class WindowsTests(IsolatedMonitor):
         self.assertEqual([p.name for p in desktop.iterdir()], [ui.TITLE + ".lnk"])
         verify = r"""
 $ErrorActionPreference='Stop'
-$path=(Get-ChildItem -Path . -Filter *.lnk -Recurse).FullName
-$s=(New-Object -ComObject WScript.Shell).CreateShortcut($path)
+$path=Get-ChildItem -Path . -Filter *.lnk -Recurse
+$s=(New-Object -ComObject Shell.Application).Namespace($path.DirectoryName).ParseName($path.Name).GetLink
 if ($s.WorkingDirectory -ne $PWD.Path) { throw 'directory' }
-if ($s.TargetPath -notlike '*pythonw.exe') { throw 'interpreter' }
+if ($s.Path -notlike '*pythonw.exe' -or -not [IO.File]::Exists($s.Path)) { throw 'interpreter' }
 if ($s.Arguments -ne ('-X utf8 "' + (Join-Path $PWD 'control_panel.py') + '" --start')) { throw 'arguments' }
-if ($s.IconLocation -ne ((Join-Path $PWD 'auto_compact.ico') + ',0')) { throw 'icon' }
+$icon=''
+if ($s.GetIconLocation([ref]$icon) -ne 0 -or $icon -ne (Join-Path $PWD 'auto_compact.ico')) { throw 'icon' }
+if ($s.ShowCommand -ne 1 -or $s.Description -notlike 'Codex Auto Compact | *') { throw 'description' }
 $s.Description = 'Unrelated link'
-$s.Save()
+$s.Save($path.FullName)
 """
         self.run_cmd(self.ps + ["-Command", verify])
         link = desktop / (ui.TITLE + ".lnk")
         before = link.read_bytes()
         self.run_cmd(command, rc=1)
         self.assertEqual(before, link.read_bytes())
+        self.assertEqual(list(desktop.iterdir()), [link])
 
     def test_installer_preserves_existing_shortcut_when_project_copy_is_incomplete(self):
         command = self.ps + ["-File", "install_shortcut.ps1", "-Desktop", str(self.root)]
@@ -294,9 +297,10 @@ $ErrorActionPreference='Stop'
 $env:PATH=$env:SystemRoot+'\System32;'+$env:SystemRoot
 $env:LOCALAPPDATA=$PWD.Path
 & .\install_shortcut.ps1 -Desktop $PWD.Path
-$path=(Get-ChildItem -Path . -Filter *.lnk).FullName
-$s=(New-Object -ComObject WScript.Shell).CreateShortcut($path)
-if ($s.TargetPath -ne (Join-Path $PWD 'Start_Auto_Compact.bat') -or $s.Arguments) { throw 'fallback' }
+$path=Get-ChildItem -Path . -Filter *.lnk
+$s=(New-Object -ComObject Shell.Application).Namespace($path.DirectoryName).ParseName($path.Name).GetLink
+if ($s.Path -ne (Join-Path $PWD 'Start_Auto_Compact.bat') -or $s.Arguments) { throw 'fallback' }
+if ($s.WorkingDirectory -ne $PWD.Path) { throw 'directory' }
 Write-Output 'PASS'
 """]
         self.assertIn("PASS", self.run_cmd(command))
@@ -316,6 +320,7 @@ ac.write_json(str(ui.SETTINGS),st)
 root=tk.Tk()
 root.withdraw()
 app=ui.Panel(root,True)
+assert ac.VERSION in root.title()
 def wait_until(condition,label):
     deadline=time.monotonic()+4
     while time.monotonic()<deadline:

@@ -6,7 +6,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $name = [regex]::Unescape('Codex \u81ea\u52a8\u538b\u7f29')
 $description = 'Codex Auto Compact | ' + [regex]::Unescape('\u542f\u52a8\u6216\u67e5\u770b\u76d1\u63a7')
-$linkPath = Join-Path $Desktop ($name + '.lnk')
+$folder = Get-Item -LiteralPath $Desktop -Force
+if ($folder -isnot [IO.DirectoryInfo]) { throw 'Desktop must be an existing directory.' }
+$linkPath = Join-Path $folder.FullName ($name + '.lnk')
 $launcher = Join-Path $PSScriptRoot 'Start_Auto_Compact.bat'
 $panel = Join-Path $PSScriptRoot 'control_panel.py'
 $icon = Join-Path $PSScriptRoot 'auto_compact.ico'
@@ -14,10 +16,96 @@ if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) { throw 'Start_Auto_
 if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'auto_compact.py') -PathType Leaf)) {
     throw 'auto_compact.py not found. Extract the entire folder before installing the shortcut.'
 }
-$shell = New-Object -ComObject WScript.Shell
-$link = $shell.CreateShortcut($linkPath)
-if ((Test-Path -LiteralPath $linkPath) -and $link.Description -ne $description) {
-    throw "Another shortcut already exists. Rename it first: $linkPath"
+
+# WScript.Shell can convert paths through the system ANSI code page. Use the
+# Unicode shell interface for the .lnk file, its target and every string field.
+if (-not ('AutoCompactShortcut' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
+
+public static class AutoCompactShortcut {
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    private class ShellLink { }
+
+    // IShellLinkW vtable order, including unused methods.
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"),
+     InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellLinkW {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, int len, IntPtr data, uint flags);
+        void GetIDList(out IntPtr list);
+        void SetIDList(IntPtr list);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, int len);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string value);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, int len);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string value);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, int len);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string value);
+        void GetHotkey(out short key);
+        void SetHotkey(short key);
+        void GetShowCmd(out int command);
+        void SetShowCmd(int command);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, int len, out int index);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string value, int index);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string value, uint reserved);
+        void Resolve(IntPtr hwnd, uint flags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string value);
+    }
+
+    private static string Read(string path, string target, string args, string dir, string icon) {
+        IShellLinkW link = (IShellLinkW)new ShellLink();
+        try {
+            ((IPersistFile)link).Load(path, 0);
+            var buf = new StringBuilder(32768);
+            if (target != null) {
+                var cmp = StringComparer.OrdinalIgnoreCase;
+                link.GetPath(buf, buf.Capacity, IntPtr.Zero, 0);
+                if (!cmp.Equals(buf.ToString(), target) || !File.Exists(target)) throw new IOException("Invalid target");
+                link.GetWorkingDirectory(buf, buf.Capacity);
+                if (!cmp.Equals(buf.ToString(), dir)) throw new IOException("Invalid working directory");
+                link.GetArguments(buf, buf.Capacity);
+                if (buf.ToString() != args) throw new IOException("Invalid arguments");
+                if (!String.IsNullOrEmpty(icon)) {
+                    int index;
+                    link.GetIconLocation(buf, buf.Capacity, out index);
+                    if (index != 0 || !cmp.Equals(buf.ToString(), icon)) throw new IOException("Invalid icon");
+                }
+            }
+            link.GetDescription(buf, buf.Capacity);
+            return buf.ToString();
+        } finally { Marshal.ReleaseComObject(link); }
+    }
+
+    public static void Install(string path, string target, string args, string dir, string icon, string description) {
+        // Validate a sibling first. Never truncate an unrelated or working shortcut on failure.
+        string tmp = Path.Combine(Path.GetDirectoryName(path), Guid.NewGuid().ToString("N") + ".lnk");
+        try {
+            IShellLinkW link = (IShellLinkW)new ShellLink();
+            try {
+                link.SetPath(target);
+                link.SetArguments(args);
+                link.SetWorkingDirectory(dir);
+                link.SetShowCmd(1);
+                link.SetDescription(description);
+                if (!String.IsNullOrEmpty(icon)) link.SetIconLocation(icon, 0);
+                ((IPersistFile)link).Save(tmp, true);
+            } finally { Marshal.ReleaseComObject(link); }
+            if (Read(tmp, target, args, dir, icon) != description) throw new IOException("Invalid description");
+            if (File.Exists(path)) {
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0 ||
+                    Read(path, null, null, null, null) != description)
+                    throw new IOException("Another shortcut already exists. Rename it first: " + path);
+                File.Replace(tmp, path, null);
+            } else {
+                File.Move(tmp, path);
+            }
+        } finally { if (File.Exists(tmp)) File.Delete(tmp); }
+    }
+}
+'@
 }
 
 function Test-WindowedPython([string]$exe) {
@@ -56,20 +144,12 @@ function Find-WindowedPython {
 
 $windowed = if (-not $ConsoleOnly -and (Test-Path -LiteralPath $panel -PathType Leaf)) { Find-WindowedPython }
 if ($windowed) {
-    $link.TargetPath = $windowed
-    $link.Arguments = '-X utf8 "' + $panel + '" --start'
+    $target = $windowed
+    $arguments = '-X utf8 "' + $panel + '" --start'
 } else {
-    $link.TargetPath = $launcher
-    $link.Arguments = ''
+    $target = $launcher
+    $arguments = ''
 }
-$link.WorkingDirectory = $PSScriptRoot
-$link.WindowStyle = 1
-$link.Description = $description
-if (Test-Path -LiteralPath $icon -PathType Leaf) { $link.IconLocation = $icon + ',0' }
-$link.Save()
-$saved = $shell.CreateShortcut($linkPath)
-if ($saved.TargetPath -ne $link.TargetPath -or $saved.Arguments -ne $link.Arguments -or
-    $saved.WorkingDirectory -ne $PSScriptRoot -or -not [IO.File]::Exists($saved.TargetPath)) {
-    throw "Shortcut verification failed: $linkPath"
-}
-Write-Output "OK: $linkPath -> $($saved.TargetPath) $($saved.Arguments)"
+if (-not (Test-Path -LiteralPath $icon -PathType Leaf)) { $icon = '' }
+[AutoCompactShortcut]::Install($linkPath, $target, $arguments, $PSScriptRoot, $icon, $description)
+Write-Output "OK: $linkPath -> $target $arguments"

@@ -16,6 +16,8 @@ You need the Windows Codex desktop app, Python 3.9+ with tkinter and Windows Pow
 
 **The shortcut starts monitoring with the saved settings. On a fresh installation the panel enables interruption, automatic continuation and thread switching by default.** A stop can interrupt a tool without undoing changes it already made. Use count-only mode for sensitive work.
 
+**Upgrading an existing installation** — Wait for any compaction and continuation to finish, stop monitoring and exit the panel. Keep `state.json` and `panel_settings.json` when extracting the new files. Reopen the panel and check its version in the title bar. Toggling monitoring inside an old panel keeps the old code loaded. The shortcut installer supports Unicode desktop and installation paths on English Windows.
+
 ## What triggers compaction?
 
 The count is the larger of the assistant-message and model-response counts since the last recorded compaction. It can increase more than once per user request. The panel considers recently updated threads (48 hours by default). Subagents are counted only.
@@ -46,7 +48,9 @@ Use one monitor per directory. Stop a running panel monitor before starting a se
 .\Stop_Auto_Compact.bat
 ```
 
-The default `auto` mode can fall back to Windows UI Automation when the port is closed. That fallback may bring the window to the foreground. Use `--trigger cdp` if foreground activity is unacceptable. Direct switching can still change the displayed thread inside Codex. The monitor verifies the visible composer against the active thread, ignoring stale startup routes. It attempts one sidebar click per thread per compaction window and never requests a full page reload. If switching stalls, open the target manually. For multiple accounts use distinct monitor folders, `CODEX_HOME` values, user data directories and ports. A port alone does not select an account.
+The default `auto` mode can fall back to Windows UI Automation when the port is closed. That fallback may bring the window to the foreground. Use `--trigger cdp` if foreground activity is unacceptable. For multiple accounts use distinct monitor folders, `CODEX_HOME` values, user data directories and ports. A port alone does not select an account.
+
+Direct switching can change the thread displayed inside Codex. The monitor checks the visible composer’s thread ID even when Codex hides the empty area above it. It ignores stale startup routes and makes one sidebar switch attempt at the threshold without requesting a page reload. If you switch away while compaction runs, the monitor may return once to continue the interrupted task. If switching stalls, open the target manually.
 
 ## Privacy and troubleshooting
 

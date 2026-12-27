@@ -736,6 +736,73 @@ class ActionTests(IsolatedMonitor):
         ac.scan_once(self.states, self.cfg, {}, persist=True)
         self.assertEqual(self.s.clicks, ["Stop"])
 
+    def test_return_to_resume_does_not_consume_the_next_threshold_switch(self):
+        self.cfg.trigger = "cdp"
+        self.s.running = True
+        self.add(started(), msg("user", "run"), *([USAGE] * 79))
+
+        def scan(*events):
+            self.add(*events)
+            active, failed = ac.scan_once(self.states, self.cfg, {}, persist=True)
+            self.assertFalse(failed)
+            self.assertTrue(ac.save_states(active))
+            self.states = ac.load_states()
+            return self.states[str(self.path)]
+
+        self.assertEqual(scan()["resume_stage"], "stopping")
+        self.assertEqual(scan(ABORT)["resume_stage"], "confirming")
+        # The user changed pages while waiting for compaction to finish.
+        self.s.routes["MAIN"] = "/local/" + OTHER
+        st = scan(BEGIN_COMPACT, compacted(), END_COMPACT)
+        self.assertEqual(st["cdp_switch_port"], self.port)
+        st["next_try_at"] = 0
+        self.assertEqual(scan()["resume_stage"], "sent")
+        st = scan(started(), msg("user", ac.RESUME_TEXT), USAGE)
+        self.assertTrue(st["resume_confirmed"])
+        self.assertEqual(st["cdp_switch_port"], 0)
+        self.s.routes["MAIN"] = "/local/" + OTHER
+        self.s.running = True
+        st = scan(*([USAGE] * 79))
+        self.assertEqual(st["blocked_note"], "OPENING-THREAD")
+        st["next_try_at"] = 0
+        self.assertEqual(scan()["resume_stage"], "stopping")
+        self.assertEqual(scan(ABORT)["resume_stage"], "confirming")
+        self.assertEqual(scan(BEGIN_COMPACT, compacted(), END_COMPACT)["resume_stage"], "sent")
+        self.assertTrue(scan(started(), msg("user", ac.RESUME_TEXT))["resume_confirmed"])
+        for _ in range(4):
+            scan()
+        self.assertEqual(self.s.clicks, ["Stop", "Compact", "Resume"] * 2)
+        self.assertEqual(self.s.ops.count("switch"), 2)
+
+    def test_legacy_confirmed_return_only_releases_the_unused_window(self):
+        self.st.update(resume_confirmed=True, compacted=1, cdp_switch_port=self.port, resp=0)
+        for count, expected in ((0, 0), (80, self.port)):
+            self.st["resp"] = count
+            self.assertTrue(ac.save_states(self.states))
+            self.assertEqual(ac.load_states()[str(self.path)]["cdp_switch_port"], expected)
+
+    def test_second_threshold_cannot_switch_away_during_cdp_compaction(self):
+        self.cfg.trigger = "cdp"
+        self.cfg.idle_seconds = 0
+        self.s.running = True
+        self.add(started(), msg("user", "run"), *([USAGE] * 79))
+        ac.scan_once(self.states, self.cfg, {}, persist=True)
+        self.add(ABORT)
+        ac.scan_once(self.states, self.cfg, {}, persist=True)
+        self.other.write_bytes(header(OTHER) + encode(*([USAGE] * 103)))
+        self.add(BEGIN_COMPACT)
+        for _ in range(8):
+            ac.scan_once(self.states, self.cfg, {}, persist=True)
+        self.assertEqual(self.s.clicks, ["Stop", "Compact"])
+        self.assertNotIn("switch", self.s.ops)
+        self.add(compacted(), END_COMPACT)
+        ac.scan_once(self.states, self.cfg, {}, persist=True)
+        self.assertEqual(self.s.clicks, ["Stop", "Compact", "Resume"])
+        self.add(started(), msg("user", ac.RESUME_TEXT))
+        ac.scan_once(self.states, self.cfg, {}, persist=True)
+        self.assertEqual(self.s.ops.count("switch"), 1)
+        self.assertEqual(self.s.routes["MAIN"], "/local/" + OTHER)
+
     def test_real_websocket_recovery_restart_then_one_resume(self):
         self.cfg.trigger = "cdp"
         self.add(*([USAGE] * 39), started(), msg("assistant", ERROR_TEXT), complete())
