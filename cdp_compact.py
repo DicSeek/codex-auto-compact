@@ -1,0 +1,640 @@
+"""Codex 桌面端的本机 CDP 通道。只连接指定回环端口，不使用代理或系统输入。"""
+import base64
+import hashlib
+import json
+import os
+import re
+import socket
+import struct
+import time
+from contextlib import ExitStack, closing, suppress
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+HOST = "127.0.0.1"
+DEFAULT_PORT = 19222
+IO_TIMEOUT = 5.0
+CONNECT_TIMEOUT = 0.25
+ACTION_TIMEOUT = 15.0
+MENU_TIMEOUT = 2.0
+EFFECT_TIMEOUT = 3.0
+MAX_MESSAGE = 4 * 1024 * 1024
+GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+THREAD = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+RESUME_TEXT = ("请从刚才中断的位置继续完成原任务。先实际读取工作目录，核对进度和仍在运行的操作，避免重复执行。"
+               "如果访问失败，请报告具体操作和错误，区分本地工作区与部署环境。如原任务已完成或已取消，请不要重新执行。")
+COMMAND = "/compact"
+
+
+class CDPError(OSError):
+    """无效的本地响应或 CDP 方法失败。错误信息不包含会话内容。"""
+
+
+ERRORS = (OSError, ValueError, RecursionError)
+
+
+def valid_port(port):
+    return type(port) is int and 1 <= port <= 65535
+
+
+def _remaining(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("CDP deadline exceeded")
+    return min(left, IO_TIMEOUT)
+
+
+def _connect(port, deadline):
+    if not valid_port(port):
+        raise ValueError("invalid CDP port")
+    return socket.create_connection((HOST, port), timeout=min(CONNECT_TIMEOUT, _remaining(deadline)))
+
+
+def port_open(port):
+    """仅用于决定能否降级。已连上的端口即使响应异常也不可再操作其他窗口。"""
+    try:
+        with _connect(port, time.monotonic() + CONNECT_TIMEOUT):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+class _Wire:
+    """HTTP 发现和 WS 升级共用缓冲区。即使对方持续滴发字节，也有总截止时间。"""
+    def __init__(self, port, deadline):
+        self.port = port
+        self.deadline = deadline
+        self.buf = bytearray()
+        self.sock = _connect(port, deadline)
+
+    def close(self):
+        self.sock.close()
+
+    def send(self, data):
+        self.sock.settimeout(_remaining(self.deadline))
+        self.sock.sendall(data)
+
+    def recv(self):
+        self.sock.settimeout(_remaining(self.deadline))
+        return self.sock.recv(65536)
+
+    def take(self, n):
+        while len(self.buf) < n:
+            data = self.recv()
+            if not data:
+                raise CDPError("unexpected EOF")
+            self.buf.extend(data)
+        data = bytes(self.buf[:n])
+        del self.buf[:n]
+        return data
+
+    def request(self, path, upgrade=None):
+        headers = upgrade or "Connection: close\r\n"
+        self.send(f"GET {path} HTTP/1.1\r\nHost: {HOST}:{self.port}\r\n{headers}\r\n".encode("ascii"))
+        while b"\r\n\r\n" not in self.buf:
+            data = self.recv()
+            if not data or len(self.buf) > 16384:
+                raise CDPError("bad HTTP header")
+            self.buf.extend(data)
+        end = self.buf.index(b"\r\n\r\n")
+        if end > 16384:
+            raise CDPError("oversize HTTP header")
+        lines = self.take(end + 4).decode("latin1").split("\r\n")
+        expected = "101" if upgrade else "200"
+        if not re.match(r"HTTP/1\.[01] " + expected + r"(?: |$)", lines[0]):
+            raise CDPError("unexpected HTTP status")  # 不跟随重定向。
+        result = {}
+        for line in lines[1:-2]:
+            key, sep, value = line.partition(":")
+            key = key.lower()
+            if not sep or (key in result and key in ("content-length", "sec-websocket-accept")):
+                raise CDPError("bad HTTP header")
+            result[key] = value.strip()
+        return result
+
+
+def _get_json(port, path, deadline):
+    # Chromium 的发现端点要求 HTTP/1.1。支持 Content-Length 或 Connection: close 后的 EOF。
+    with closing(_Wire(port, deadline)) as wire:
+        headers = wire.request(path)
+        if "transfer-encoding" in headers:
+            raise CDPError("unexpected HTTP encoding")
+        if "content-length" in headers:
+            size = int(headers["content-length"])
+            if not 0 < size <= MAX_MESSAGE:
+                raise CDPError("invalid JSON response length")
+            return json.loads(wire.take(size))
+        while len(wire.buf) <= MAX_MESSAGE:
+            chunk = wire.recv()
+            if not chunk:
+                return json.loads(wire.buf)
+            wire.buf.extend(chunk)
+        raise CDPError("oversize JSON response")
+
+
+def _ws_path(url, port):
+    # 只接受所选端口发布的页面端点，拒绝外部地址、其他实例和浏览器级端点。
+    if not isinstance(url, str) or not url.startswith(f"ws://{HOST}:{port}/devtools/page/"):
+        raise CDPError("not a local page WebSocket")
+    path = url[len(f"ws://{HOST}:{port}"):]
+    if not re.fullmatch(r"/devtools/page/[A-Za-z0-9_-]+", path):
+        raise CDPError("invalid page endpoint")
+    return path
+
+
+class CDP:
+    """单请求、单页面的 RFC 6455 文本客户端。无需后台接收线程。"""
+    def __init__(self, url, port, deadline=None):
+        path = _ws_path(url, port)
+        self.limit = deadline if deadline is not None else float("inf")
+        self.sequence = 0
+        self.closed = False
+        self.wire = _Wire(port, min(self.limit, time.monotonic() + IO_TIMEOUT))
+        try:
+            nonce = base64.b64encode(os.urandom(16))
+            reply = self.wire.request(path, "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                                      f"Sec-WebSocket-Key: {nonce.decode('ascii')}\r\nSec-WebSocket-Version: 13\r\n")
+            expected = base64.b64encode(hashlib.sha1(nonce + GUID).digest()).decode("ascii")
+            if (reply.get("sec-websocket-accept") != expected or reply.get("upgrade", "").lower() != "websocket"
+                    or "upgrade" not in [v.strip() for v in reply.get("connection", "").lower().split(",")]
+                    or reply.get("sec-websocket-extensions")):
+                raise CDPError("invalid WebSocket upgrade")
+        except BaseException:
+            self.wire.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.wire.deadline = min(self.limit, time.monotonic() + 0.1)
+            with suppress(OSError):
+                self._send(8, struct.pack("!H", 1000))
+        self.wire.close()
+
+    def _send(self, opcode, data):
+        n = len(data)
+        if n > MAX_MESSAGE:
+            raise CDPError("oversize outbound frame")
+        length = bytes([128 | n]) if n < 126 else (
+            b"\xfe" + struct.pack("!H", n) if n <= 65535 else b"\xff" + struct.pack("!Q", n))
+        mask = os.urandom(4)
+        masked = bytes(value ^ mask[i % 4] for i, value in enumerate(data))
+        self.wire.send(bytes([128 | opcode]) + length + mask + masked)
+
+    def _message(self):
+        data = bytearray()
+        started = False
+        while True:
+            _remaining(self.wire.deadline)
+            first, size = self.wire.take(2)
+            opcode, final = first & 15, first & 128
+            if first & 112 or size & 128 or (opcode >= 8 and (not final or size > 125)):
+                raise CDPError("invalid WebSocket frame")
+            if size == 126:
+                size = struct.unpack("!H", self.wire.take(2))[0]
+            elif size == 127:
+                size = struct.unpack("!Q", self.wire.take(8))[0]
+            if size > MAX_MESSAGE or (opcode < 8 and len(data) + size > MAX_MESSAGE):
+                raise CDPError("oversize WebSocket message")
+            payload = self.wire.take(size)
+            if opcode == 8:
+                self.closed = True
+                with suppress(OSError):
+                    self._send(8, payload if size != 1 else struct.pack("!H", 1002))
+                raise CDPError("page WebSocket closed")
+            if opcode == 9:
+                self._send(10, payload)
+                continue
+            if opcode == 10:
+                continue
+            if opcode != (0 if started else 1):
+                raise CDPError("unexpected data frame")
+            started = True
+            data.extend(payload)
+            if final:
+                return json.loads(data.decode("utf8"))
+
+    def call(self, method, params=None, timeout=IO_TIMEOUT):
+        if self.closed:
+            raise CDPError("closed WebSocket")
+        self.wire.deadline = min(self.limit, time.monotonic() + timeout)
+        self.sequence += 1
+        body = {"id": self.sequence, "method": method, "params": params or {}}
+        self._send(1, json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf8"))
+        while True:
+            reply = self._message()
+            if not isinstance(reply, dict):
+                raise CDPError("invalid CDP reply")
+            if reply.get("id") != self.sequence:
+                continue  # 异步事件或旧请求的迟到响应。
+            if "error" in reply or not isinstance(reply.get("result"), dict):
+                raise CDPError("CDP method failed: " + method)
+            return reply["result"]
+
+    def evaluate(self, expression, timeout=IO_TIMEOUT):
+        reply = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True}, timeout)
+        result = reply.get("result")
+        if "exceptionDetails" in reply or not isinstance(result, dict) or "value" not in result:
+            raise CDPError("page evaluation failed")
+        return result["value"]
+
+
+def _main_url(url):
+    if not isinstance(url, str) or not url.startswith("app://-/"):
+        return False
+    parts = urlsplit(url)
+    routes = [parts.path, parts.fragment]
+    for fragment in (parts.query, parts.fragment):
+        routes.extend(v for k, v in parse_qsl(fragment) if k == "initialRoute")
+    return not any(re.match(r"^/(?:avatar-overlay|spotlight|devtools)(?:[/?#]|$)", route) for route in routes)
+
+
+def pages(port, deadline=None):
+    targets = _get_json(port, "/json/list", deadline if deadline is not None else time.monotonic() + IO_TIMEOUT)
+    if not isinstance(targets, list):
+        raise CDPError("invalid page list")
+    urls = []
+    for page in targets:
+        if not isinstance(page, dict) or page.get("type") != "page" or not _main_url(page.get("url")):
+            continue
+        url = page.get("webSocketDebuggerUrl")
+        _ws_path(url, port)
+        urls.append(url)
+    return urls
+
+
+def cdp_status(port=DEFAULT_PORT):
+    try:
+        deadline = time.monotonic() + 1.5
+        info = _get_json(port, "/json/version", deadline)
+        if not isinstance(info, dict) or not isinstance(info.get("Browser"), str) or not info["Browser"]:
+            raise CDPError("invalid version")
+        return {"ok": True, "browser": info["Browser"], "pages": len(pages(port, deadline))}
+    except ERRORS:
+        return {"ok": False, "browser": "", "pages": 0}
+
+
+# /json/list 中的 URL 可能仍是入口地址。以渲染进程报告的实际 pathname 为准。
+_LOCATION = """(() => ({path: location.pathname, href: location.href,
+    entry: performance.getEntriesByType('navigation')[0]?.name || location.href}))()"""
+
+# 在一次同步求值中核对路由、编辑器、草稿和按钮，随后才点击。用户文字不传回 Python。
+# marker 是本次输入独有的临时属性，避免切换、重载或重建编辑器后误清同文草稿。
+_DOM = r"""(({op, path, dest, marker, text}) => {
+  const samePage = () => location.href.startsWith('app://-/') && location.pathname === path;
+  if (!samePage()) return 'SESSION-CHANGED';
+  const visible = el => el.getClientRects().length > 0 && !el.closest('[hidden],[inert],[aria-hidden="true"]') &&
+    el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true});
+  const all = selector => [...document.querySelectorAll(selector)].filter(visible);
+  const enabled = el => !el.matches(':disabled') && !el.closest('[aria-disabled="true"],[inert]');
+  const editors = all('.ProseMirror[contenteditable="true"]');
+  if (!editors.length) return 'NO-COMPOSER';
+  if (editors.length !== 1) return 'AMBIGUOUS';
+  const editor = editors[0];
+  const owns = () => editor.isConnected && !!editor[marker];
+  const read = () => {
+    const raw = editor.innerText;
+    return editor.querySelector('br.ProseMirror-trailingBreak:last-child') ? raw.replace(/\r?\n$/, '') : raw;
+  };
+  // innerText 会折叠首尾空格。要求 DOM 原文也一致，避免把仅含空格或隐藏字符的草稿视为空。
+  const rich = () => editor.textContent !== read() || editor.childElementCount > 1 || editor.querySelector(
+    'br:not(.ProseMirror-trailingBreak),img,video,audio,[contenteditable="false"],[data-attachment-id],[data-mention-id]');
+  const label = b => (b.getAttribute('aria-label') || b.innerText || '').trim().replace(/\s+/g, ' ');
+  const composer = editor.closest('form,[data-testid="composer"],[data-composer]');
+  const buttons = all('button[class*="size-token-button-composer"],button[class*="bg-composer-primary"]')
+    .filter(b => !b.closest('article,[data-message-id]') && (!composer || composer.contains(b)));
+  const stop = buttons.filter(b => /^(stop( generating| response| turn)?|停止(生成|回复|响应)?)$/i.test(label(b)));
+  const send = buttons.filter(b => /^(send( message| now| follow-up| prompt)?|发送(消息|后续消息|提示)?|立即发送)$/i.test(
+    label(b).replace(/\s*[(（](?:Ctrl\+)?(?:Enter|Return|回车|↵)[)）]$/i, '')));
+  const main = [...stop, ...send];
+  const alternative = buttons.some(b => /^(continue( generating)?|resume( task)?|dictate|start dictation|(?:start )?voice mode|use voice|继续(生成|任务)?|恢复任务|(?:开始)?听写|(?:开始|使用)?语音(?:模式|输入)?)$/i.test(label(b)) ||
+    (!enabled(b) && b.classList.contains('bg-composer-primary')));
+  const form = composer || editor.parentElement;
+  const attached = () => form.querySelector('[data-attachment-id],[data-testid*="attachment-preview"],[data-testid*="attachment-chip"]') ||
+    [...form.querySelectorAll('input[type=file]')].some(f => f.files.length) ||
+    [...form.querySelectorAll('button[aria-label]')].some(b => /^(remove (attachment|image|file)|(?:移除|删除)(?:附件|图片|文件))/i.test(label(b)));
+  const draft = () => read() !== '' || rich() || attached() || send.some(enabled);
+  if (op === 'switch' || op === 'verifySwitch') {
+    if (draft()) return 'SWITCH-DRAFT';
+    if (!main.length && !alternative) return 'SEND-UNKNOWN';
+    if (op === 'switch') {
+      // 使用应用自己的路由链接。直接改 history 可能只换地址，旧会话仍能接受输入。
+      const links = all('nav a[href],aside a[href],[role=navigation] a[href],[data-testid*="sidebar"] a[href]')
+        .filter(a => a.href === 'app://-' + dest && !a.target && !a.hasAttribute('download') && enabled(a));
+      if (links.length === 1) { links[0].click(); return 'SPA'; }
+    }
+    return 'NAVIGATE';
+  }
+  const clearOwnText = () => {
+    if (!owns()) return 'SESSION-CHANGED';
+    const state = editor[marker];
+    state.dispose();
+    if (op === 'release' || read() === '') return 'OK';
+    if (!state.inserted || state.changed || read() !== text || rich() || attached()) return 'COMPOSER-BUSY';
+    if (document.activeElement !== editor && document.activeElement !== document.body) return 'NO-FOCUS';
+    editor.focus({preventScroll:true});
+    if (!samePage() || document.activeElement !== editor || read() !== text || rich() || attached()) return 'COMPOSER-BUSY';
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    const selection = getSelection();
+    selection.removeAllRanges(); selection.addRange(range);
+    document.execCommand('delete');
+    // Chromium 删除最后一个字符后可能先留下裸 br，ProseMirror 在下一次 DOM 更新时才加类名。
+    const justDeleted = editor.textContent === '' && /^<(?:p|div)><br><\/(?:p|div)>$|^<br>$/i.test(editor.innerHTML);
+    return read() === '' || justDeleted ? 'OK' : 'CLEAR-FAILED';
+  };
+  if (op === 'clear' || op === 'release') return clearOwnText();
+  const menu = () => {
+    const items = all('[role=option],[role=menuitem],[id*="-option-"],[class*="suggestion-menu"] button,' +
+      '[class*="slash-command"] button,[class*="suggestion-menu-item"],[class*="slash-command-item"],' +
+      '.suggestion-menu > div,.slash-command > div,button.slash-command');
+    const matches = items.filter(el => enabled(el) && !editor.contains(el) && !el.closest('article,[data-message-id]') &&
+      /^(?:\/?compact|压缩(?:上下文)?)(?:$|\s*(?:压缩|总结|将当前|在此|(?:当前|此)(?:对话|会话|聊天|上下文))|\s+(?:compact\b|summarize\b|\/compact\b|(?:this |the |current )?(?:chat|conversation|context)\b)|compact this chat\b)/i.test(label(el)));
+    return matches.filter(el => !matches.some(child => child !== el && el.contains(child)));
+  };
+  if (op === 'effect' || op === 'settle') {
+    if (stop.length === 1 || (owns() && read() === '' && !rich())) {
+      if (op === 'settle' && owns()) editor[marker].dispose();
+      return 'SELECTED';
+    }
+    if (!owns() || read() !== text || rich() || attached()) return 'ACTION-UNCERTAIN';
+    const status = menu().length ? 'ROW-STILL-OPEN' : 'ROW-NO-EFFECT';
+    // 清理时再同步核对一次，避免把刚刚生效的选择误当成需要重试的菜单。
+    if (op === 'settle' && clearOwnText() !== 'OK') return 'ACTION-UNCERTAIN';
+    return status;
+  }
+  if (main.length > 1) return 'AMBIGUOUS';
+  if (op === 'stop') {
+    if (read() !== '' || rich() || attached()) return 'COMPOSER-BUSY';
+    if (send.length) return 'TURN-NOT-RUNNING';
+    if (!stop.length || !enabled(stop[0])) return 'NO-STOP-BUTTON';
+    stop[0].click(); return 'STOP-REQUESTED-UI';
+  }
+  if (stop.length) return 'TURN-RUNNING';
+  if (op === 'focus' || op === 'verifyInput') {
+    if (draft()) return 'COMPOSER-BUSY';
+    if (!buttons.length) return 'NO-SEND-BUTTON';
+    if (!send.length && !alternative) return 'SEND-UNKNOWN';
+    if (op === 'focus') {
+      editor.focus({preventScroll:true});
+      if (!samePage() || !editor.isConnected || draft()) return 'SESSION-CHANGED';
+      const state = {inserted:false, changed:false};
+      // verifyInput 和 Input.insertText 是两条消息。若期间编辑器被替换、失焦或出现草稿，
+      // 在浏览器实际写入前取消本次命令。普通用户输入照常通过，并取消程序对文本的所有权。
+      const check = e => {
+        if (state.inserted || !e.isTrusted || e.inputType !== 'insertText' || e.data !== text) {
+          if (e.target === editor) state.changed = true;
+          return;
+        }
+        if (!samePage() || !owns() || state.changed || e.target !== editor || document.activeElement !== editor ||
+            !document.hasFocus() || draft() || e.isComposing || e.defaultPrevented) {
+          e.preventDefault();
+          state.changed = true;
+          return;
+        }
+        state.inserted = true;
+      };
+      state.dispose = () => {
+        window.removeEventListener('beforeinput', check, true);
+        clearTimeout(state.timer);
+        delete editor[marker];
+      };
+      Object.defineProperty(editor, marker, {configurable:true, value:state});
+      window.addEventListener('beforeinput', check, true);
+      state.timer = setTimeout(state.dispose, 16000);
+    }
+    if (!owns() || !document.hasFocus() || document.activeElement !== editor) return 'NO-FOCUS';
+    return 'READY';
+  }
+  if (!owns()) return 'SESSION-CHANGED';
+  if (editor[marker].changed || !editor[marker].inserted) return 'COMPOSER-BUSY';
+  if (rich() || attached()) return 'COMPOSER-BUSY';
+  if (read() === '') return 'WAIT-INPUT';
+  if (read() !== text) return 'COMPOSER-BUSY';
+  if (document.activeElement !== editor || !document.hasFocus()) return 'NO-FOCUS';
+  if (op === 'resume') {
+    if (!send.length || !enabled(send[0])) return 'WAIT-SEND';
+    send[0].click(); return 'RESUME-REQUESTED';
+  }
+  if (op === 'compact') {
+    const rows = menu();
+    if (rows.length > 1) return 'AMBIGUOUS';
+    if (!rows.length) return 'WAIT-MENU';
+    rows[0].click(); return 'CLICKED';
+  }
+  return 'SCRIPT-ERROR';
+})"""
+
+
+def _location(page, skip_auxiliary=False):
+    loc = page.evaluate(_LOCATION)
+    # /json/list 中的辅助页有时也只显示 index.html，实际路由在页面加载后才可见。
+    if skip_auxiliary and isinstance(loc, dict):
+        href = loc.get("href")
+        if isinstance(href, str) and href.startswith("app://-/") and not _main_url(href):
+            return None
+    if (not isinstance(loc, dict) or not _main_url(loc.get("href"))
+            or loc.get("path") != urlsplit(loc["href"]).path):
+        raise CDPError("unexpected page route")
+    return loc
+
+
+def _navigation_url(entry, dest, current=""):
+    if not _main_url(entry) or not dest.startswith("/local/") or not THREAD.fullmatch(dest[7:]):
+        raise CDPError("invalid navigation")
+    parts = urlsplit(entry)
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    fragment = parse_qsl(parts.fragment, keep_blank_values=True)
+    # 导航性能条目可能不带当前页的片段。热更新入口仍需在 # 中设置 initialRoute。
+    if not parts.fragment and not any(k == "initialRoute" for k, _ in query) and _main_url(current):
+        fragment = parse_qsl(urlsplit(current).fragment, keep_blank_values=True)
+    in_hash = any(k == "initialRoute" for k, _ in fragment)
+    query = [(k, v) for k, v in query if k != "initialRoute"]
+    if in_hash:
+        fragment = [(k, v) for k, v in fragment if k != "initialRoute"]
+        fragment.append(("initialRoute", dest))
+    else:
+        query.append(("initialRoute", dest))
+    # 用文档入口而非旧会话的 SPA 路由重载，保留入口上的其他启动参数。
+    path = "/" if parts.path.startswith("/local/") else parts.path
+    return urlunsplit(("app", "-", path, urlencode(query), urlencode(fragment) if in_hash else parts.fragment))
+
+
+def _dom(page, op, path, *, dest="", marker="", text="", timeout=IO_TIMEOUT):
+    args = {"op": op, "path": path, "dest": dest, "marker": marker, "text": text}
+    result = page.evaluate(_DOM + "(" + json.dumps(args, ensure_ascii=True) + ")", timeout)
+    if not isinstance(result, str) or not re.fullmatch("[A-Z-]{2,32}", result):
+        raise CDPError("invalid page response")
+    return result
+
+
+def _switch(page, loc, dest, guard):
+    path = loc["path"]
+    code = guard() or _dom(page, "switch", path, dest=dest)
+    if code == "SPA":
+        until = time.monotonic() + 0.6
+        while time.monotonic() < until:
+            current = _location(page)["path"]
+            if current == dest:
+                return "OPENING-THREAD"
+            if current != path:
+                return "SESSION-CHANGED"
+            time.sleep(0.05)
+    elif code != "NAVIGATE":
+        return code
+    entry = loc.get("entry")
+    if not _main_url(entry):
+        entry = loc["href"]
+    url = _navigation_url(entry, dest, loc["href"])
+    # SPA 尝试后有可能已经换页、写入日志或产生草稿。不得盲目重新加载。
+    code = guard() or _dom(page, "verifySwitch", path)
+    if code != "NAVIGATE":
+        return code
+    reason = guard()
+    if reason:
+        return reason
+    result = page.call("Page.navigate", {"url": url})
+    return "OPEN-FAILED" if result.get("errorText") or result.get("isDownload") else "OPENING-THREAD"
+
+
+def _poll(check, timeout, pending):
+    deadline = time.monotonic() + timeout
+    code = check(_remaining(deadline))
+    while code in pending and deadline - time.monotonic() > 0.10:
+        time.sleep(0.05)
+        # 调度延迟可能让等待跨过截止点。不要用只剩几毫秒的预算发出新的点击或查询。
+        # 正在等待响应的调用若超时，仍交由上层按结果不明处理。
+        left = deadline - time.monotonic()
+        if left < 0.05:
+            break
+        code = check(min(IO_TIMEOUT, left))
+    return code
+
+
+def _operate(page, path, action, guard):
+    marker = "__auto_compact_" + os.urandom(12).hex()
+    text = RESUME_TEXT if action == "Resume" else COMMAND
+    focused = inserted = attempted = False
+    result = "CDP-UNAVAILABLE"
+
+    def step(op, timeout=IO_TIMEOUT):
+        return _dom(page, op, path, marker=marker, text=text, timeout=timeout)
+
+    def click(timeout):
+        nonlocal attempted
+        reason = guard()
+        if reason:
+            return reason
+        # 只有收到了明确的未点击结果才允许稍后再试。断线时按钮可能已经生效。
+        attempted = True
+        code = step(action.lower(), timeout)
+        attempted = code in ("CLICKED", "RESUME-REQUESTED", "STOP-REQUESTED-UI")
+        return code
+
+    def run():
+        nonlocal focused, inserted
+        if action == "Stop":
+            return click(IO_TIMEOUT)
+        focused = True
+        code = guard() or step("focus")
+        if code != "READY":
+            return code
+        code = guard() or step("verifyInput")
+        if code != "READY":
+            return code
+        reason = guard()
+        if reason:
+            return reason
+        inserted = True
+        page.call("Input.insertText", {"text": text})
+        code = _poll(click, MENU_TIMEOUT, {"WAIT-INPUT", "WAIT-SEND", "WAIT-MENU"})
+        if code == "CLICKED":
+            try:
+                effect = _poll(lambda timeout: step("effect", timeout), EFFECT_TIMEOUT, {"ROW-STILL-OPEN", "ROW-NO-EFFECT"})
+            except (TimeoutError, socket.timeout):  # noqa: UP041 - Python 3.9 区分这两种超时。
+                # 只有收到 CLICKED 后的只读观察可在 finally 清理时复核。绝不重发点击。
+                return "CHECK-EFFECT"
+            # 一旦点击过，跳页、控件消失等情形都不能作为「未点击」再试。
+            return effect if effect in ("SELECTED", "ROW-STILL-OPEN", "ROW-NO-EFFECT") else "ACTION-UNCERTAIN"
+        return {"WAIT-INPUT": "SET-FAILED" if action == "Resume" else "TYPE-FAILED",
+                "WAIT-SEND": "SEND-UNKNOWN", "WAIT-MENU": "NO-MENU"}.get(code, code)
+
+    try:
+        page.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        result = run()
+    except ERRORS:
+        result = "ACTION-UNCERTAIN" if attempted else "CDP-UNAVAILABLE"
+    finally:
+        if result in ("CHECK-EFFECT", "ROW-STILL-OPEN", "ROW-NO-EFFECT"):
+            result = "ACTION-UNCERTAIN"
+            with suppress(*ERRORS):
+                settled = step("settle", 1.0)
+                if settled in ("SELECTED", "ROW-STILL-OPEN", "ROW-NO-EFFECT"):
+                    result = settled
+        elif focused:
+            clear = inserted and result not in ("RESUME-REQUESTED", "SELECTED", "ACTION-UNCERTAIN")
+            try:
+                cleanup = step("clear" if clear else "release", 1.0)
+            except ERRORS:
+                cleanup = "CLEAR-FAILED"
+            if clear and cleanup != "OK":
+                if attempted:
+                    result = "ACTION-UNCERTAIN"
+                elif result not in ("STOP-REQUESTED", "SESSION-CHANGED"):
+                    result = cleanup if cleanup in ("COMPOSER-BUSY", "SESSION-CHANGED") else "CLEAR-FAILED"
+        with suppress(*ERRORS):
+            page.call("Emulation.setFocusEmulationEnabled", {"enabled": False}, timeout=0.5)
+    return result
+
+
+def execute(st, action="Compact", *, port=DEFAULT_PORT, stop_file, switch=False, stopping=None):
+    """仅操作指定端口内唯一匹配的本地 UUID。切换后本轮不再操作编辑器。"""
+    tid = st.get("thread_id")
+    if (not isinstance(tid, str) or not THREAD.fullmatch(tid) or st.get("identity_conflict")
+            or not os.path.basename(st["path"]).lower().endswith(tid + ".jsonl")):
+        return "ID-MISMATCH"
+    if action not in ("Compact", "Resume", "Stop"):
+        return "SCRIPT-ERROR"
+
+    def guard():
+        if os.path.exists(stop_file) or (stopping and stopping()):
+            return "STOP-REQUESTED"
+        try:
+            stat = os.stat(st["path"])
+        except OSError:
+            return "SESSION-CHANGED"
+        if (stat.st_size != st["offset"] or stat.st_mtime_ns != st["mtime_ns"]
+                or (st.get("file_id") and stat.st_ino != st["file_id"])):
+            return "SESSION-CHANGED"
+        return ""
+
+    reason = guard()
+    if reason:
+        return reason
+    dest = "/local/" + tid
+    deadline = time.monotonic() + ACTION_TIMEOUT
+    try:
+        with ExitStack() as stack:
+            candidates = []
+            for url in pages(port, deadline):
+                page = stack.enter_context(CDP(url, port, deadline))
+                loc = _location(page, skip_auxiliary=True)
+                if loc is not None:
+                    candidates.append((page, loc))
+            matches = [page for page, loc in candidates if loc["path"] == dest]
+            if len(matches) == 1:
+                return guard() or _operate(matches[0], dest, action, guard)
+            if not candidates:
+                return "NO-WINDOW"
+            if len(matches) > 1 or (switch and len(candidates) > 1):
+                return "AMBIGUOUS"
+            if not switch:
+                return "NOT-ON-SCREEN"
+            return _switch(*candidates[0], dest, guard)
+    except ERRORS:
+        return "CDP-UNAVAILABLE"
