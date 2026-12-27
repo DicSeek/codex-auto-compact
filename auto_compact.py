@@ -1472,7 +1472,16 @@ _lock_handle = None
 
 def try_lock(path, create=True):
     """获取非阻塞独占锁。返回的文件句柄关闭时由系统释放。"""
-    handle = open(path, "a+b" if create else "r+b")  # noqa: SIM115 - 调用方持有此锁直到显式关闭
+    for attempt in range(5):
+        try:
+            handle = open(path, "a+b" if create else "r+b")  # noqa: SIM115 - 调用方持有此锁直到显式关闭
+            break
+        except PermissionError:
+            # Windows may deny opening a file between DeleteFile and final removal.
+            # Only retry the open, never wait on an acquired lock or mask a real ACL error.
+            if os.name != "nt" or attempt == 4:
+                raise
+            time.sleep(0.02)
     try:
         if os.name == "nt":
             import msvcrt
@@ -1553,13 +1562,13 @@ def release_lock():
     if _lock_handle is None:
         return
     _lock_handle.close()
-    _lock_handle = None
     # Windows 上已打开的文件不能删除，另一进程抢先获取锁时会保留该文件。
     if os.name == "nt":
         try:
             os.remove(LOCK_FILE)
         except OSError:
             pass
+    _lock_handle = None
 
 
 def request_stop():

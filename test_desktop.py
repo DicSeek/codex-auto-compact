@@ -294,8 +294,10 @@ $s.Save($path.FullName)
     def test_console_fallback_without_graphical_python(self):
         command = self.ps + ["-Command", r"""
 $ErrorActionPreference='Stop'
-$env:PATH=$env:SystemRoot+'\System32;'+$env:SystemRoot
+# Hosted Windows images can also install the Python launcher in %SystemRoot%.
+$env:PATH=$PWD.Path
 $env:LOCALAPPDATA=$PWD.Path
+if (Get-Command py.exe,pythonw.exe -ErrorAction SilentlyContinue) { throw 'test PATH contains Python' }
 & .\install_shortcut.ps1 -Desktop $PWD.Path
 $path=Get-ChildItem -Path . -Filter *.lnk
 $s=(New-Object -ComObject Shell.Application).Namespace($path.DirectoryName).ParseName($path.Name).GetLink
@@ -304,6 +306,20 @@ if ($s.WorkingDirectory -ne $PWD.Path) { throw 'directory' }
 Write-Output 'PASS'
 """]
         self.assertIn("PASS", self.run_cmd(command))
+
+    def test_lock_probe_during_windows_deletion_and_recreation(self):
+        with patch("builtins.open", side_effect=[PermissionError(), FileNotFoundError()]):
+            self.assertFalse(ac.monitor_running())
+        real_open = open
+        with patch("builtins.open", side_effect=[PermissionError(), real_open(ac.LOCK_FILE, "a+b")]):
+            self.assertTrue(ac.acquire_lock())
+        try:
+            self.assertTrue(ac.monitor_running())
+        finally:
+            ac.release_lock()
+        self.assertFalse(ac.monitor_running())
+        with patch("builtins.open", side_effect=PermissionError()), self.assertRaises(PermissionError):
+            ac.monitor_running()
 
     def test_tk_panel_flow_without_interacting_with_the_desktop(self):
         # 使用真实控件，在隐藏的测试窗口里验证设置、筛选、停止、重新启动和退出。
