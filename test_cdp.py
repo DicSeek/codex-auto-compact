@@ -16,7 +16,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Queue
 from unittest.mock import Mock, patch
-from urllib.parse import parse_qs, urlsplit
 
 import auto_compact as ac
 import cdp_compact as cdp
@@ -99,6 +98,8 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if opcode == 10:
                     s.pongs.append(body)
+                    if len(s.pongs) == 3:
+                        s.pongs_received.set()
                     continue
                 assert opcode == 1
                 request = json.loads(body)
@@ -137,9 +138,11 @@ class LocalPage(ThreadingHTTPServer):
         super().__init__((cdp.HOST, 0), Handler)
         self.routes = {"MAIN": ROUTE}
         self.targets = [self.target("MAIN")]
-        self.entry = "app://-/index.html?lang=zh&initialRoute=%2F"
+        self.entry = None
+        self.pongs_received = threading.Event()
         self.http_status = 200
-        self.bad_upgrade = self.error = self.fragment = self.running = self.attached = self.spa = False
+        self.bad_upgrade = self.error = self.fragment = self.running = self.attached = False
+        self.spa = "works"
         self.draft = self.effect = ""
         self.menu = self.send = True
         self.ops, self.clicks, self.calls, self.pongs, self.closes = [], [], [], [], []
@@ -180,16 +183,14 @@ class LocalPage(ThreadingHTTPServer):
             if self.hook:
                 self.hook()
             return {}
-        if method == "Page.navigate":
-            parts = urlsplit(params["url"])
-            self.routes[name] = parse_qs(parts.query + "&" + parts.fragment)["initialRoute"][0]
-            return {"frameId": "example"}
         if method != "Runtime.evaluate":
             raise AssertionError(method)
         expr = params["expression"]
         if expr == cdp._LOCATION:
             path = self.routes[name]
-            value = {"path": path, "href": "app://-" + path, "entry": self.entry}
+            value = {"path": path, "href": "app://-" + (path or "/index.html"), "active": path}
+            if self.entry:
+                value.update(path="/index.html", href=self.entry)
         elif expr.startswith(cdp._DOM + "("):
             args = json.loads(expr[len(cdp._DOM) + 1 : -1])
             self.ops.append(args["op"])
@@ -203,16 +204,16 @@ class LocalPage(ThreadingHTTPServer):
     def dom(self, name, op, path, dest, marker, text):
         if self.routes[name] != path:
             return "SESSION-CHANGED"
-        if op in ("switch", "verifySwitch"):
+        if op == "switch":
             if self.draft or self.attached:
                 return "SWITCH-DRAFT"
-            if self.spa and op == "switch":
-                if self.spa == "works":
-                    self.routes[name] = dest
-                else:
-                    self.draft = "new draft"
-                return "SPA"
-            return "NAVIGATE"
+            if not self.spa:
+                return "CDP-NO-TARGET"
+            if self.spa == "disconnect":
+                return "disconnect"
+            if self.spa == "works":
+                self.routes[name] = dest
+            return "SPA"
         if op == "release":
             return "OK"
         if op in ("settle", "clear"):
@@ -311,6 +312,7 @@ class ProtocolTests(unittest.TestCase):
         with cdp.CDP(self.url, self.port) as page:
             for value in ("压缩", "x" * 800, "z" * 135000):
                 self.assertEqual(page.evaluate(value), value)
+        self.assertTrue(self.s.pongs_received.wait(2), self.s.pongs)
         self.assertEqual(self.s.pongs, [b"probe"] * 3)
 
     def test_invalid_upgrade_cdp_error_and_exception(self):
@@ -410,13 +412,24 @@ class ActionTests(IsolatedMonitor):
         self.assertEqual(self.execute(switch=True), "NO-WINDOW")
         self.assertEqual(self.s.clicks, ["Compact"])
 
-    def test_hash_initial_route_survives_entry_without_fragment(self):
-        entry = "app://-/index.html?lang=zh"
-        current = "app://-/local/" + OTHER + "#initialRoute=%2Fold&dev=1"
-        target = urlsplit(cdp._navigation_url(entry, ROUTE, current))
-        self.assertEqual(target.path, "/index.html")
-        self.assertEqual(parse_qs(target.fragment), {"initialRoute": [ROUTE], "dev": ["1"]})
-        self.assertEqual(parse_qs(target.query), {"lang": ["zh"]})
+    def test_static_entry_real_active_id_overrides_stale_launch_routes(self):
+        for separator in ("?", "#"):
+            self.s.entry = "app://-/index.html" + separator + "restoreLastRoute=1&initialRoute=%2Flocal%2F" + OTHER
+            self.assertEqual(self.execute(), "SELECTED")
+            self.s.entry = "app://-/index.html" + separator + "initialRoute=%2Flocal%2F" + TID
+            self.s.routes["MAIN"] = "/local/" + OTHER
+            self.assertEqual(self.execute(), "NOT-ON-SCREEN")
+            self.s.routes["MAIN"] = ROUTE
+        self.assertEqual(self.s.clicks, ["Compact", "Compact"])
+
+    def test_conflicting_visible_composer_and_sidebar_never_switch_or_type(self):
+        self.s.entry = "app://-/index.html?initialRoute=%2Flocal%2F" + TID
+        self.s.routes["MAIN"] = None
+        for action in ("Stop", "Compact", "Resume"):
+            self.assertEqual(self.execute(action, switch=True), "CDP-IDENTITY")
+        self.assertFalse(self.s.ops)
+        self.assertFalse(self.s.clicks)
+        self.assertTrue(all(m == "Runtime.evaluate" for _, m, _ in self.s.calls))
 
     def test_draft_and_attachment_block_actions_and_navigation(self):
         for draft, attached in [("  ", False), ("/compact", False), (ac.RESUME_TEXT, False), ("", True)]:
@@ -431,32 +444,72 @@ class ActionTests(IsolatedMonitor):
         self.assertFalse(self.s.clicks)
         self.assertFalse(any(m in ("Page.navigate", "Input.insertText") for _, m, _ in self.s.calls))
 
-    def test_spa_no_eager_action_and_navigate_with_both_route_formats(self):
-        self.s.routes["MAIN"] = "/"
-        self.s.spa = "works"
+    def test_spa_switch_only_then_recheck_visible_composer_next_scan(self):
+        self.s.entry = "app://-/index.html?initialRoute=%2Flocal%2F" + OTHER
+        self.s.routes["MAIN"] = "/local/" + OTHER
         self.assertEqual(self.execute(switch=True), "OPENING-THREAD")
-        self.assertFalse(any(m == "Page.navigate" for _, m, _ in self.s.calls))
+        self.assertEqual(self.s.ops, ["switch"])
         self.assertFalse(self.s.clicks)
-        self.s.spa = False
-        for field in ("query", "fragment"):
-            self.s.routes["MAIN"] = "/local/" + OTHER
-            separator = "&" if field == "query" else "#"
-            self.s.entry = "app://-/index.html?lang=zh" + separator + "initialRoute=%2Fold&theme=dark"
-            self.assertEqual(self.execute(switch=True), "OPENING-THREAD")
-            nav = [p["url"] for _, m, p in self.s.calls if m == "Page.navigate"][-1]
-            parts = urlsplit(nav)
-            self.assertEqual(parts.path, "/index.html")
-            self.assertEqual(parse_qs(getattr(parts, field))["initialRoute"], [ROUTE])
-            self.assertEqual(parse_qs(parts.query)["lang"], ["zh"])
-            self.assertIn("theme=dark", nav)
-            self.assertFalse(self.s.clicks)
         self.assertEqual(self.execute(), "SELECTED")
+        self.assertFalse(any(m in ("Page.navigate", "Page.reload") for _, m, _ in self.s.calls))
 
-    def test_spa_failure_rechecks_new_draft_before_navigate(self):
-        self.s.spa = "changed"
-        self.s.routes["MAIN"] = "/"
-        self.assertEqual(self.execute(switch=True), "SWITCH-DRAFT")
-        self.assertFalse(any(m == "Page.navigate" for _, m, _ in self.s.calls))
+    def test_missing_sidebar_never_reloads_a_static_entry(self):
+        self.s.spa = False
+        for separator in ("?", "#"):
+            self.s.entry = "app://-/index.html" + separator + "initialRoute=%2Flocal%2F" + TID
+            self.s.routes["MAIN"] = "/local/" + OTHER
+            for _ in range(3):
+                self.assertEqual(self.execute(switch=True), "CDP-NO-TARGET")
+        self.assertTrue(all(m == "Runtime.evaluate" for _, m, _ in self.s.calls))
+        self.assertFalse(self.s.clicks)
+
+    def test_late_switch_or_user_takeover_never_repeats_a_sidebar_click(self):
+        self.s.routes["MAIN"] = "/local/" + OTHER
+        self.s.entry = "app://-/index.html?initialRoute=%2Flocal%2F" + TID
+        self.s.spa = "stalled"
+        self.cfg.trigger = "cdp"
+        self.cfg.idle_seconds = 0
+        self.add(started(), msg("user", "run"), *([USAGE] * 81))
+        ac.scan_once(self.states, self.cfg, {}, persist=True)
+        self.assertEqual(self.st["blocked_note"], "OPENING-THREAD")
+        self.assertEqual(self.st["cdp_switch_port"], self.port)
+        self.add(complete())
+        self.assertTrue(ac.save_states(self.states))
+        states = ac.load_states()
+        st = states[self.st["path"]]
+        for _ in range(6):
+            st.update(switch_at=time.time()-90, next_try_at=0)
+            ac.scan_once(states, self.cfg, {}, persist=True)
+            self.assertEqual(st["blocked_note"], "CDP-SWITCH-WAIT")
+        self.assertEqual(self.s.ops, ["switch"])
+        self.assertFalse(self.s.clicks)
+        self.assertTrue(all(m == "Runtime.evaluate" for _, m, _ in self.s.calls))
+        self.assertIn("手动打开", ac.session_status(st, self.cfg, {})[1])
+        self.s.routes["MAIN"] = ROUTE
+        st["next_try_at"] = 0
+        ac.scan_once(states, self.cfg, {}, persist=True)
+        self.assertEqual(self.s.clicks, ["Compact"])
+        self.assertEqual(self.s.ops.count("switch"), 1)
+        ac.apply(st, compacted())
+        self.assertEqual(st["cdp_switch_port"], 0)
+
+    def test_switch_unknown_result_survives_port_failure_and_blocks_uia(self):
+        self.s.routes["MAIN"] = "/local/" + OTHER
+        self.s.spa = "disconnect"
+        self.cfg.idle_seconds = 0
+        self.add(*([USAGE] * 82))
+        with patch.object(cdp, "port_open", PORT_OPEN):
+            ac.scan_once(self.states, self.cfg, {}, persist=True)
+        self.assertEqual(self.st["blocked_note"], "CDP-SWITCH-WAIT")
+        self.st["next_try_at"] = 0
+        with patch.object(cdp, "port_open", return_value=False), patch.object(ac, "ui_action", side_effect=AssertionError):
+            ac.scan_once(self.states, self.cfg, self.names, persist=True)
+        self.assertEqual(self.st["blocked_note"], "CDP-UNAVAILABLE")
+        self.st["next_try_at"] = 0
+        with patch.object(cdp, "port_open", PORT_OPEN):
+            ac.scan_once(self.states, self.cfg, {}, persist=True)
+        self.assertEqual(self.s.ops.count("switch"), 1)
+        self.assertFalse(self.s.clicks)
 
     def test_after_insert_guard_stop_size_time_route_and_user_edit(self):
         def change_stamp():

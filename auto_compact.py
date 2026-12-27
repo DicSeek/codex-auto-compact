@@ -41,10 +41,14 @@ BLOCKED = {
     "NO-SEND-BUTTON", "SEND-UNKNOWN", "AMBIGUOUS", "SESSION-CHANGED", "STOP-REQUESTED", "USER-ACTIVE",
     "DUPLICATE-ROLLOUT", "ID-MISMATCH", "STATE-UNAVAILABLE", "TURN-NOT-RUNNING", "NO-STOP-BUTTON",
     "OPENING-THREAD", "OPEN-FAILED", "SWITCH-DRAFT", "SWITCH-UNAVAILABLE", "CDP-UNAVAILABLE",
+    "CDP-NO-TARGET", "CDP-SWITCH-WAIT", "CDP-IDENTITY",
 }
 
 # CLI、控制面板和日志共用同一组可操作的提示。
 HINTS = {
+    "CDP-NO-TARGET": "侧栏未找到安全的会话入口，请展开项目或手动打开目标会话。不会刷新窗口",
+    "CDP-SWITCH-WAIT": "已尝试切换一次，请手动打开目标会话。只复核，不再自动切换或刷新",
+    "CDP-IDENTITY": "暂时无法核对当前输入框所属的会话，等待页面就绪或手动打开目标会话",
     "CDP-UNAVAILABLE": "请用后台模式启动 Codex，并检查 CDP 调试端口和对应账号",
     "NO-WINDOW": "请打开 Codex 桌面端", "MINIMIZED": "请还原 Codex 窗口",
     "NO-DOCUMENT": "等会话界面加载完成", "HOME-SCREEN": "请打开目标会话",
@@ -72,7 +76,8 @@ HINTS = {
     "SWITCH-UNAVAILABLE": "未找到支持会话链接的 Codex 桌面端，请手动打开目标会话",
 }
 BLOCKED_LABELS = {
-    "CDP-UNAVAILABLE": "后台直连不可用",
+    "CDP-UNAVAILABLE": "后台直连不可用", "CDP-IDENTITY": "核对会话中",
+    "CDP-NO-TARGET": "请打开会话", "CDP-SWITCH-WAIT": "等待手动打开",
     "NO-WINDOW": "请打开 Codex", "MINIMIZED": "窗口已最小化", "NO-DOCUMENT": "页面加载中",
     "HOME-SCREEN": "未打开会话", "NOT-ON-SCREEN": "会话在后台", "NO-FOREGROUND": "窗口在后台",
     "COMPOSER-BUSY": "有草稿或附件", "USER-ACTIVE": "等待键鼠空闲", "SESSION-CHANGED": "重新核对中",
@@ -133,6 +138,7 @@ def new_state(path):
         "phase": "armed", "fired_at": 0.0, "fired_compacted": 0, "fired_offset": 0,
         "attempts": 0, "next_try_at": 0.0, "last_failure": "",
         "turn_user": False, "turn_responses": 0, "turn_trigger": "", "switch_at": 0.0,
+        "cdp_switch_port": 0,
         "turn_tools": 0, "turn_tools_known": True, "last_asst_text": "",
         "workspace_recovered": False, "workspace_turn": "",
         "resume_stage": "", "resume_turn": "", "resume_at": 0.0, "resume_window": 0, "resume_title": "",
@@ -292,7 +298,7 @@ def apply(st, rec):
                   limit_logged=False, over_logged=False, dry_logged=False, pending_compact=False,
                   cap_logged=False, gave_up_logged=False, no_effect_logged=False, disarmed=False,
                   phase="armed", attempts=0, next_try_at=0.0, text_only_at=0.0, switch_at=0.0, resume_confirmed=False,
-                  stop_used=False, menu_retried=False, workspace_recovered=False, workspace_turn="",
+                  stop_used=False, menu_retried=False, workspace_recovered=False, workspace_turn="", cdp_switch_port=0,
                   turn_tools=st["turn_tools"] if st["busy"] else 0, last_asst_text="",
                   blocked_note="", blocked_log_at=0.0, last_failure="", text_only=0,
                   fired_at=0.0, fired_offset=0, fired_compacted=0, fired_text_only=0)
@@ -680,9 +686,19 @@ def cdp_action(st, cfg, action, stopping=None):
     if is_subagent(st) or file_thread_id(st["path"]) != st["thread_id"] or st["identity_conflict"]:
         return "ID-MISMATCH"
     switch = auto_switch(cfg)
+    # 同一压缩窗口至多点击一次侧栏。任务完成、冷却到期、重启都不能再次切走用户当前会话。
+    issued = st.get("cdp_switch_port", 0)
+    if issued and issued != cfg.cdp_port:
+        return "CDP-UNAVAILABLE"
     code = cdp_compact.execute(st, action, port=cfg.cdp_port, stop_file=STOP_FILE,
-                               switch=switch and switch_due(st), stopping=stopping)
-    return track_switch(st, action, code) if switch else code
+                               switch=switch and not issued and switch_due(st), stopping=stopping)
+    if code in ("OPENING-THREAD", "CDP-SWITCH-WAIT"):
+        st["cdp_switch_port"] = cfg.cdp_port
+    if switch:
+        code = track_switch(st, action, code)
+        if issued and code == "NOT-ON-SCREEN":
+            return "CDP-SWITCH-WAIT"
+    return code
 
 
 def ui_action(st, cfg, names, action="Compact"):
@@ -814,7 +830,7 @@ def mark_pending(st, now):
 
 
 def blocked_delay(st, cfg, code, cycle=False):
-    if code == "CDP-UNAVAILABLE":
+    if code in ("CDP-UNAVAILABLE", "CDP-NO-TARGET", "CDP-SWITCH-WAIT", "CDP-IDENTITY"):
         return min(5.0, cfg.blocked_retry)
     if auto_switch(cfg):
         if code in WINDOW_WAIT:
@@ -1268,6 +1284,8 @@ def scan_once(states, cfg, names=None, act=True, persist=False, cancel=None, ret
                 break
             tid = st["thread_id"]
             reason = "DUPLICATE-ROLLOUT" if counts[tid] > 1 else skipped.get(tid)
+            if st["cdp_switch_port"] and (cfg.trigger != "cdp" or cfg.cdp_port != st["cdp_switch_port"]):
+                reason = reason or "CDP-UNAVAILABLE"
             action = cycle_action(st, cfg)
             if action:
                 if not persist or errors:
@@ -1304,7 +1322,7 @@ def blocked_status(st, cfg, remaining):
     hint = HINTS.get(reason, reason)
     label = BLOCKED_LABELS.get(reason, "稍后重试")
     if auto_switch(cfg) and reason in WINDOW_WAIT:
-        hint = "窗口暂未就绪，稍后会自动重新切换"
+        hint = ("等待核对会话，窗口不会刷新" if cfg.trigger == "cdp" else "窗口暂未就绪，稍后会自动重新切换")
     if reason == "USER-ACTIVE" and getattr(cfg, "allow_mouse_move", False):
         label, hint = "等待输入结束", "可移动鼠标。输入、点击、拖拽或无法区分操作时会暂缓"
     retry = f"{remaining} 秒后复查" if remaining else "正在复查"

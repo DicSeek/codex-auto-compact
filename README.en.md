@@ -46,7 +46,7 @@ Use one monitor per directory. Stop a running panel monitor before starting a se
 .\Stop_Auto_Compact.bat
 ```
 
-The default `auto` mode can fall back to Windows UI Automation when the port is closed. That fallback may bring the window to the foreground. Use `--trigger cdp` if foreground activity is unacceptable. Direct switching can still change the displayed thread inside Codex. For multiple accounts use distinct monitor folders, `CODEX_HOME` values, user data directories and ports. A port alone does not select an account.
+The default `auto` mode can fall back to Windows UI Automation when the port is closed. That fallback may bring the window to the foreground. Use `--trigger cdp` if foreground activity is unacceptable. Direct switching can still change the displayed thread inside Codex. The monitor verifies the visible composer against the active thread, ignoring stale startup routes. It attempts one sidebar click per thread per compaction window and never requests a full page reload. If switching stalls, open the target manually. For multiple accounts use distinct monitor folders, `CODEX_HOME` values, user data directories and ports. A port alone does not select an account.
 
 ## Privacy and troubleshooting
 

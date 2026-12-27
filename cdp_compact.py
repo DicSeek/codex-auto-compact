@@ -8,7 +8,7 @@ import socket
 import struct
 import time
 from contextlib import ExitStack, closing, suppress
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 19222
@@ -279,19 +279,55 @@ def cdp_status(port=DEFAULT_PORT):
         return {"ok": False, "browser": "", "pages": 0}
 
 
-# /json/list 中的 URL 可能仍是入口地址。以渲染进程报告的实际 pathname 为准。
-_LOCATION = """(() => ({path: location.pathname, href: location.href,
-    entry: performance.getEntriesByType('navigation')[0]?.name || location.href}))()"""
-
-# 在一次同步求值中核对路由、编辑器、草稿和按钮，随后才点击。用户文字不传回 Python。
-# marker 是本次输入独有的临时属性，避免切换、重载或重建编辑器后误清同文草稿。
-_DOM = r"""(({op, path, dest, marker, text}) => {
-  const samePage = () => location.href.startsWith('app://-/') && location.pathname === path;
-  if (!samePage()) return 'SESSION-CHANGED';
+# 桌面版可能一直停留在 /index.html。initialRoute 只代表启动意图，绝不能用来确认当前会话。
+# 查找和执行复用同一段同步检查，忽略预挂载的后台编辑器，不传回用户文字。
+_SURFACE = r"""
   const visible = el => el.getClientRects().length > 0 && !el.closest('[hidden],[inert],[aria-hidden="true"]') &&
     el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true});
   const all = selector => [...document.querySelectorAll(selector)].filter(visible);
   const enabled = el => !el.matches(':disabled') && !el.closest('[aria-disabled="true"],[inert]');
+  const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+  const attr = 'data-app-action-sidebar-thread-';
+  const sideRows = () => all('[data-app-action-sidebar-thread-row][data-app-action-sidebar-thread-id]')
+    .filter(e => !e.closest('article,[data-message-id],[contenteditable=true],[data-codex-composer-root],[data-app-action-timeline-scroll]'));
+  const localRow = (e,id) => e.getAttribute(attr+'id') === 'local:'+id &&
+    e.getAttribute(attr+'host-id') === 'local' && e.getAttribute(attr+'kind') === 'local' &&
+    (!e.hasAttribute('data-sidebar-archive-thread-id') || e.getAttribute('data-sidebar-archive-thread-id') === id);
+  const activePath = () => {
+    const raw = location.pathname;
+    const inputs = all('.ProseMirror[contenteditable="true"]');
+    const root = inputs.length === 1 && inputs[0].closest('[data-codex-composer-root]');
+    const active = sideRows().filter(r => r.getAttribute(attr+'active') === 'true');
+    let id = '';
+    if (root) {
+      const marks = [...root.querySelectorAll('[data-above-composer-conversation-id]')]
+        .filter(m => m.closest('[data-codex-composer-root]') === root && !inputs[0].contains(m));
+      if (marks.length) {
+        if (marks.length !== 1 || !visible(marks[0])) return null;
+        id = marks[0].getAttribute('data-above-composer-conversation-id');
+        if (!uuid.test(id) || (root.hasAttribute('data-composer-placement') &&
+            root.getAttribute('data-composer-placement') !== 'thread')) return null;
+      } else if (root.getAttribute('data-composer-placement') === 'thread' && !raw.startsWith('/local/')) {
+        return null;
+      }
+    }
+    if (raw.startsWith('/local/')) {
+      if (!uuid.test(raw.slice(7)) || (id && raw.slice(7) !== id)) return null;
+      id = raw.slice(7);
+    } else if (id && raw !== '/index.html' && raw !== '/') return null;
+    if (active.some(e => !id || !localRow(e,id))) return null;
+    return id ? '/local/'+id : raw;
+  };
+"""
+
+_LOCATION = "(() => {" + _SURFACE + """
+  return {path:location.pathname, href:location.href, active:activePath()};
+})()"""
+
+# marker 是本次输入独有的临时属性，避免切换或编辑器重建后误清同文草稿。
+_DOM = "(({op, path, dest, marker, text}) => {" + _SURFACE + r"""
+  const samePage = () => location.href.startsWith('app://-/') && activePath() === path;
+  if (!samePage()) return 'SESSION-CHANGED';
   const editors = all('.ProseMirror[contenteditable="true"]');
   if (!editors.length) return 'NO-COMPOSER';
   if (editors.length !== 1) return 'AMBIGUOUS';
@@ -305,7 +341,7 @@ _DOM = r"""(({op, path, dest, marker, text}) => {
   const rich = () => editor.textContent !== read() || editor.childElementCount > 1 || editor.querySelector(
     'br:not(.ProseMirror-trailingBreak),img,video,audio,[contenteditable="false"],[data-attachment-id],[data-mention-id]');
   const label = b => (b.getAttribute('aria-label') || b.innerText || '').trim().replace(/\s+/g, ' ');
-  const composer = editor.closest('form,[data-testid="composer"],[data-composer]');
+  const composer = editor.closest('[data-codex-composer-root]') || editor.closest('form,[data-testid="composer"],[data-composer]');
   const buttons = all('button[class*="size-token-button-composer"],button[class*="bg-composer-primary"]')
     .filter(b => !b.closest('article,[data-message-id]') && (!composer || composer.contains(b)));
   const stop = buttons.filter(b => /^(stop( generating| response| turn)?|停止(生成|回复|响应)?)$/i.test(label(b)));
@@ -319,16 +355,42 @@ _DOM = r"""(({op, path, dest, marker, text}) => {
     [...form.querySelectorAll('input[type=file]')].some(f => f.files.length) ||
     [...form.querySelectorAll('button[aria-label]')].some(b => /^(remove (attachment|image|file)|(?:移除|删除)(?:附件|图片|文件))/i.test(label(b)));
   const draft = () => read() !== '' || rich() || attached() || send.some(enabled);
-  if (op === 'switch' || op === 'verifySwitch') {
+  if (op === 'switch' || op === 'inspectSwitch') {
     if (draft()) return 'SWITCH-DRAFT';
+    if (main.length > 1) return 'AMBIGUOUS';
     if (!main.length && !alternative) return 'SEND-UNKNOWN';
-    if (op === 'switch') {
-      // 使用应用自己的路由链接。直接改 history 可能只换地址，旧会话仍能接受输入。
-      const links = all('nav a[href],aside a[href],[role=navigation] a[href],[data-testid*="sidebar"] a[href]')
-        .filter(a => a.href === 'app://-' + dest && !a.target && !a.hasAttribute('download') && enabled(a));
-      if (links.length === 1) { links[0].click(); return 'SPA'; }
+    if (!dest.startsWith('/local/') || !uuid.test(dest.slice(7)) || dest === path) return 'SESSION-CHANGED';
+    if (all('[aria-modal=true],[role=dialog][data-state=open]').length) return 'CDP-NO-TARGET';
+    // 同一个会话可以同时出现在最近会话和项目列表中。只选已核实的同一主机、同一 ID。
+    const rows = sideRows().filter(r => localRow(r,dest.slice(7)) && enabled(r) &&
+      r.matches('[role=button],button') && !r.closest('a[href]') &&
+      r.closest('[data-sidebar-nav-list],[data-sidebar-archive-list],aside,nav,[role=navigation]') &&
+      r.getAttribute('data-sidebar-thread-actions-disabled') !== 'true' &&
+      r.getAttribute(attr+'active') !== 'true');
+    const inView = rows.filter(r => {
+      const box = r.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.left + box.width/2, box.top + box.height/2);
+      return hit && r.contains(hit);
+    });
+    const group = inView.length ? inView : rows;
+    const recent = group.filter(r => r.closest('[data-sidebar-archive-list]')?.parentElement?.hasAttribute('data-sidebar-nav-list'));
+    const candidates = recent.length ? recent : group;
+    if (candidates.length > 1) return 'AMBIGUOUS';
+    if (candidates.length === 1) {
+      if (op === 'inspectSwitch') return 'SWITCH-READY';
+      candidates[0].click();
+      return 'SPA';
     }
-    return 'NAVIGATE';
+    // 老版本可能只有链接。预先取消浏览器默认跳转，只允许应用自己的单页路由处理事件。
+    const links = all('nav a[href],aside a[href],[role=navigation] a[href],[data-testid*="sidebar"] a[href]')
+      .filter(a => a.href === 'app://-' + dest && !a.target && !a.hasAttribute('download') && enabled(a) &&
+        !a.closest('article,[data-message-id],[contenteditable=true],[data-app-action-timeline-scroll]'));
+    if (links.length !== 1) return links.length ? 'AMBIGUOUS' : 'CDP-NO-TARGET';
+    if (op === 'inspectSwitch') return 'SWITCH-READY';
+    const event = new MouseEvent('click',{bubbles:true,cancelable:true,view:window});
+    event.preventDefault();
+    links[0].dispatchEvent(event);
+    return 'SPA';
   }
   const clearOwnText = () => {
     if (!owns()) return 'SESSION-CHANGED';
@@ -441,28 +503,14 @@ def _location(page, skip_auxiliary=False):
     if (not isinstance(loc, dict) or not _main_url(loc.get("href"))
             or loc.get("path") != urlsplit(loc["href"]).path):
         raise CDPError("unexpected page route")
-    return loc
-
-
-def _navigation_url(entry, dest, current=""):
-    if not _main_url(entry) or not dest.startswith("/local/") or not THREAD.fullmatch(dest[7:]):
-        raise CDPError("invalid navigation")
-    parts = urlsplit(entry)
-    query = parse_qsl(parts.query, keep_blank_values=True)
-    fragment = parse_qsl(parts.fragment, keep_blank_values=True)
-    # 导航性能条目可能不带当前页的片段。热更新入口仍需在 # 中设置 initialRoute。
-    if not parts.fragment and not any(k == "initialRoute" for k, _ in query) and _main_url(current):
-        fragment = parse_qsl(urlsplit(current).fragment, keep_blank_values=True)
-    in_hash = any(k == "initialRoute" for k, _ in fragment)
-    query = [(k, v) for k, v in query if k != "initialRoute"]
-    if in_hash:
-        fragment = [(k, v) for k, v in fragment if k != "initialRoute"]
-        fragment.append(("initialRoute", dest))
-    else:
-        query.append(("initialRoute", dest))
-    # 用文档入口而非旧会话的 SPA 路由重载，保留入口上的其他启动参数。
-    path = "/" if parts.path.startswith("/local/") else parts.path
-    return urlunsplit(("app", "-", path, urlencode(query), urlencode(fragment) if in_hash else parts.fragment))
+    active = loc.get("active", loc["path"])
+    if active is None:
+        # 页面尚未挂载完成，或地址、侧栏与可见输入框的身份不一致。不可切换或操作。
+        return {**loc, "path": None}
+    if active != loc["path"] and not (loc["path"] in ("/", "/index.html") and isinstance(active, str)
+            and active.startswith("/local/") and THREAD.fullmatch(active[7:])):
+        raise CDPError("invalid active thread")
+    return {**loc, "path": active}
 
 
 def _dom(page, op, path, *, dest="", marker="", text="", timeout=IO_TIMEOUT):
@@ -474,32 +522,16 @@ def _dom(page, op, path, *, dest="", marker="", text="", timeout=IO_TIMEOUT):
 
 
 def _switch(page, loc, dest, guard):
-    path = loc["path"]
-    code = guard() or _dom(page, "switch", path, dest=dest)
-    if code == "SPA":
-        until = time.monotonic() + 0.6
-        while time.monotonic() < until:
-            current = _location(page)["path"]
-            if current == dest:
-                return "OPENING-THREAD"
-            if current != path:
-                return "SESSION-CHANGED"
-            time.sleep(0.05)
-    elif code != "NAVIGATE":
-        return code
-    entry = loc.get("entry")
-    if not _main_url(entry):
-        entry = loc["href"]
-    url = _navigation_url(entry, dest, loc["href"])
-    # SPA 尝试后有可能已经换页、写入日志或产生草稿。不得盲目重新加载。
-    code = guard() or _dom(page, "verifySwitch", path)
-    if code != "NAVIGATE":
-        return code
+    # 只触发站内切换。桌面端使用内存路由，重新加载入口会闪现启动画面并恢复错误的会话。
     reason = guard()
     if reason:
         return reason
-    result = page.call("Page.navigate", {"url": url})
-    return "OPEN-FAILED" if result.get("errorText") or result.get("isDownload") else "OPENING-THREAD"
+    try:
+        code = _dom(page, "switch", loc["path"], dest=dest)
+    except ERRORS:
+        # 请求可能已被接收。后续仅核对是否到达，不再次点击。
+        return "CDP-SWITCH-WAIT"
+    return "OPENING-THREAD" if code == "SPA" else code
 
 
 def _poll(check, timeout, pending):
@@ -627,6 +659,8 @@ def execute(st, action="Compact", *, port=DEFAULT_PORT, stop_file, switch=False,
                 if loc is not None:
                     candidates.append((page, loc))
             matches = [page for page, loc in candidates if loc["path"] == dest]
+            if any(loc["path"] is None for _, loc in candidates):
+                return "CDP-IDENTITY"
             if len(matches) == 1:
                 return guard() or _operate(matches[0], dest, action, guard)
             if not candidates:
