@@ -1,0 +1,20 @@
+Codex 自动压缩 v2.0.0  |  Windows x64 免安装版
+
+完整解压到可写目录，保留 _internal 文件夹、图标和 uia_compact.ps1。无需安装 Python。
+双击 CodexAutoCompact.exe 先预览。核对账号、设置后点「启动监控」。也可用 --start 直接启动。
+最小化可继续监控。关闭面板会停止本面板启动的监控。监控不会自动重启 Codex 或写入其全局配置。
+
+升级前等压缩和接续结束，关闭旧面板。把新版解压到原目录，保留 state.json、panel_settings.json 和账号前缀文件。
+不要在不同目录同时监控同一账号。日志和状态可能含会话标识、路径和计数，请妥善保管。
+
+自动模式优先使用已托管会话的本机原生服务，其余由桌面通道处理。后台直连可选。
+兼容模式依赖 Windows PowerShell 和可见窗口。遇到草稿、活动输入或身份无法核对会暂缓操作。
+新安装按最近上报的上下文占用率和响应次数保护判断。无可靠用量时使用计数。旧设置沿用原值。
+有待返回的工具、待答问题或刚开始的新任务时暂缓中断。后台执行和外部写入仍需人工核对。
+「运行统计」区分接续送达、实际执行和结果证据。证据无法保证所有业务要求已满足。
+
+Extract the complete folder to a writable location. Run CodexAutoCompact.exe for preview or use --start to monitor.
+Keep _internal and the sidecar files together. Python is included. UI automation needs Windows PowerShell.
+Close the previous monitor after pending operations finish. Keep its settings and state files in the same directory.
+Use one monitor per profile. The panel does not restart Codex or edit global configuration on startup.
+Review resumed work before relying on external side effects. Logs and state contain local metadata.

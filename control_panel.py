@@ -10,16 +10,20 @@ from pathlib import Path
 from queue import Empty, Queue
 
 import auto_compact as ac
-import cdp_compact
 import codex_launcher
 
-HERE = Path(__file__).resolve().parent
-SETTINGS = HERE / "panel_settings.json"
-PANEL_LOCK = HERE / "panel.lock"
-SHOW = HERE / "panel.show"
+HERE = Path(ac.HERE)
+SETTINGS = HERE / (ac.PROFILE.prefix + "panel_settings.json")
+PANEL_LOCK = HERE / (ac.PROFILE.prefix + "panel.lock")
+SHOW = HERE / (ac.PROFILE.prefix + "panel.show")
 TITLE = "Codex 自动压缩"
 DEFAULTS = {"threshold": 80, "idle": 20, "thread": "", "count_only": False, "resume_after_compact": True,
-            "switch_threads": True, "allow_mouse_move": True, "cdp_port": cdp_compact.DEFAULT_PORT}
+            "switch_threads": True, "allow_mouse_move": True, "context_percent": 80, "urgent_percent": 92,
+            "threshold_mode": "auto", "trigger": "auto", "native_workers": 3, "workspace_recovery": "structured",
+            "compact_subagents": False, "notify": False}
+CHANNELS = {"auto": "自动选择", "native": "仅原生服务", "cdp": "仅后台直连", "ui": "仅窗口自动化"}
+MODES = {"auto": "占用率与次数保护", "tokens": "仅上下文占用率", "count": "仅响应次数"}
+RECOVERY = {"structured": "仅结构化错误", "off": "关闭", "strict-text": "兼容直接报错"}
 GREEN = "#08675d"
 INK = "#142e30"
 MUTED = "#526869"
@@ -39,19 +43,29 @@ def options(values):
         raise ValueError("压缩阈值请输入 1 到 9999 的整数。")
     if type(idle) is not int or not 0 <= idle <= 86400:
         raise ValueError("空闲秒数请输入 0 到 86400 的整数。")
-    if not cdp_compact.valid_port(values["cdp_port"]):
-        raise ValueError("CDP 调试端口请输入 1 到 65535 的整数。")
     if not isinstance(thread, str) or (thread and not ac.THREAD_ID.fullmatch(thread)):
         raise ValueError("会话 ID 不正确，请重新选择。")
-    if any(type(values[k]) is not bool for k in ("count_only", "resume_after_compact", "switch_threads", "allow_mouse_move")):
+    if any(type(values[k]) is not bool for k, default in DEFAULTS.items() if type(default) is bool):
         raise ValueError("监控模式无效。")
-    args = ["--threshold", str(threshold), "--hard-cap", str(max(95, threshold)), "--idle-seconds", str(idle)]
-    args += ["--cdp-port", str(values["cdp_port"])]
+    if (any(type(values[k]) is not int for k in ("context_percent", "urgent_percent", "native_workers"))
+            or not 1 <= values["context_percent"] <= values["urgent_percent"] <= 100
+            or not 1 <= values["native_workers"] <= 8):
+        raise ValueError("占用率须在 1 到 100 之间，紧急线不得低于触发线，并行数须在 1 到 8 之间。")
+    if any(not isinstance(values[k], str) or values[k] not in choices for k, choices in (
+            ("trigger", CHANNELS), ("threshold_mode", MODES), ("workspace_recovery", RECOVERY))):
+        raise ValueError("连接方式、阈值方式或工作区恢复设置无效。")
+    args = ["--threshold", str(threshold), "--hard-cap", str(max(95, threshold)), "--idle-seconds", str(idle),
+            "--context-percent", str(values["context_percent"]), "--urgent-percent", str(values["urgent_percent"]),
+            "--threshold-mode", values["threshold_mode"], "--native-workers", str(values["native_workers"]),
+            "--workspace-recovery", values["workspace_recovery"]]
     if thread:
         args += ["--thread", thread]
-    if values["count_only"]:
-        args += ["--trigger", "none"]
-    elif values["resume_after_compact"]:
+    args += ["--trigger", "none" if values["count_only"] else values["trigger"]]
+    if values["notify"]:
+        args.append("--notify")
+    if values["compact_subagents"] and not values["count_only"]:
+        args.append("--compact-subagents")
+    if not values["count_only"] and values["resume_after_compact"]:
         args.append("--resume-after-compact")
     if values["switch_threads"] and not values["count_only"]:
         args.append("--switch-threads")
@@ -66,7 +80,9 @@ def load_settings():
     except FileNotFoundError:
         return DEFAULTS.copy()
     if isinstance(data, dict):
-        for key in ("resume_after_compact", "switch_threads", "allow_mouse_move", "cdp_port"):
+        data.pop("cdp_port", None)
+        for key in ("resume_after_compact", "switch_threads", "allow_mouse_move", "context_percent", "urgent_percent",
+                    "threshold_mode", "trigger", "native_workers", "workspace_recovery", "compact_subagents", "notify"):
             data.setdefault(key, DEFAULTS[key])
     options(data)
     return data
@@ -104,7 +120,7 @@ def rows_for(active, names, cfg):
     cfg = ac.channel_config(cfg)
     rows = {}
     for st in sorted(active.values(), key=ac.activity_ns, reverse=True):
-        tid = st["thread_id"]
+        tid = st["thread_id"] or ac.file_thread_id(st["path"])
         if not tid:
             continue
         if tid in rows:
@@ -115,14 +131,20 @@ def rows_for(active, names, cfg):
         name, same = names.get(tid, ("", 0))
         suffix = f" · {tid[-6:]}" if not name or same > 1 else ""
         status, hint = ac.session_status(st, cfg, names)
-        retry_key = ac.menu_retry_key(st, cfg)
-        if retry_key and not ac.binding_matches(st, cfg, names):
+        retry_key = ac.menu_retry_key(st, cfg, names)
+        if retry_key and st["resume_turn"] and not ac.binding_matches(st, cfg, names):
             retry_key = None
         rows[tid] = {
             "name": (name or "未命名") + suffix, "suffix": suffix, "status": status,
             "hint": hint, "count": ac.turn_count(st), "retry_key": retry_key,
-            "urgent": not ac.is_subagent(st) and (st["limit_hit"] or ac.turn_count(st) >= cfg.hard_cap
-                                                    or st["resume_stage"] == "manual"),
+            "retry_label": ("重试压缩" if not st["resume_turn"] else
+                            "重试压缩并恢复目标" if st["goal_pause"] == "paused" else "重试压缩并继续"),
+            "urgent": bool(st["read_error"] or st["verification"] == "review" or st["resume_stage"] == "manual"
+                           or not ac.is_subagent(st) and ac.policy.reached(st, cfg) and not st["skip_history"]),
+            "ratio": ac.policy.ratio(st), "capacity": ac.policy.capacity(st, cfg), "basis": ac.policy.basis(st, cfg),
+            "target": cfg.context_percent, "pending": len(st["pending_calls"]) + len(st["pending_events"]),
+            "results": st["verify_progress"], "verification": st["verification"],
+            "todo": len(set(st["checkpoint_todo"]) - set(st["plan_done"])),
             "model": st["model"] or "模型待识别", "comp": st["compacted"], "sub": ac.is_subagent(st),
             "mtime": ac.activity_ns(st), "asst": st["asst"], "resp": st["resp"], "invalid": st["invalid_lines"],
         }
@@ -180,11 +202,11 @@ def stop_external(events):
     events.put(("stopped", None, error))
 
 
-def launch_background(events, port):
+def launch_background(events):
     try:
-        ok, message = codex_launcher.start_codex(port)
+        ok, message = codex_launcher.start_codex()
     except Exception:  # noqa: BLE001 - 确保工作线程退出时按钮恢复可用
-        ok, message = False, "启动 Codex 时发生错误，请检查安装与调试端口。"
+        ok, message = False, "启动 Codex 时发生错误，请检查安装与账号目录。"
     events.put(("launched", ok, message))
 
 
@@ -215,7 +237,7 @@ class Panel:
             self.settings_invalid = True
             self.error = "设置文件无法读取。请打开设置，确认并保存后再启动。"
             autostart = False
-        root.title(f"{TITLE}  v{ac.VERSION}")
+        root.title(f"{TITLE} · {ac.PROFILE.label}  v{ac.VERSION}")
         root.configure(bg=PAPER)
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.report_callback_exception = self.callback_error
@@ -313,7 +335,7 @@ class Panel:
         area.grid(row=3, sticky="nsew", padx=p(25))
         self.table = ttk.Treeview(area, columns=("name", "progress", "comp", "status", "age"),
                                   show="headings", height=4, selectmode="browse")
-        for key, title, width, anchor in [("name", "会话", 205, "w"), ("progress", "当前计数", 91, "center"),
+        for key, title, width, anchor in [("name", "会话", 205, "w"), ("progress", "占用 / 次数", 114, "center"),
                                            ("comp", "已压缩", 80, "center"), ("status", "状态", 125, "center"),
                                            ("age", "最近更新", 111, "center")]:
             self.table.heading(key, text=title, anchor=anchor)
@@ -337,9 +359,10 @@ class Panel:
         self.foot = self.label(bottom, "", 9, MUTED, justify="left", wraplength=p(480))
         self.foot.pack(side="left", fill="x", expand=True)
         self.button(bottom, "运行日志", self.open_log).pack(side="right")
+        self.button(bottom, "运行统计", self.metrics).pack(side="right", padx=(0, p(8)))
         self.scope_btn = self.button(bottom, "只监控选中项", self.set_scope)
         self.scope_btn.pack(side="right", padx=(0, p(8)))
-        bottom.bind("<Configure>", lambda e: self.foot.configure(wraplength=max(p(170), e.width - p(260))))
+        bottom.bind("<Configure>", lambda e: self.foot.configure(wraplength=max(p(145), e.width - p(350))))
         root.bind("<F5>", lambda _: self.request_refresh())
         root.bind("<Control-comma>", lambda _: self.settings())
 
@@ -364,7 +387,8 @@ class Panel:
                 "已暂停", "标题重复", "标题不可用", "记录重复", "标识不符", "稍后重试", "需手动确认") else "main")
             if row["urgent"]:
                 tag = "urgent"
-            values = ("  " + row["name"], row["count"], row["comp"], row["status"], describe_age(row["mtime"], now))
+            usage = f"{row['ratio']:.0f}%" if row["ratio"] is not None else "—"
+            values = ("  " + row["name"], f"{usage} / {row['count']}", row["comp"], row["status"], describe_age(row["mtime"], now))
             if self.table.exists(tid):
                 self.table.item(tid, values=values, tags=(tag,))
                 if reordered:
@@ -423,24 +447,33 @@ class Panel:
         messagebox.showinfo("会话详情", f"{row['name']}\n\n{row['status']} · {row['hint']}\n\n"
                             f"助手消息 {row['asst']} 次    模型响应 {row['resp']} 次\n"
                             f"当前计数 {row['count']} 次    已压缩 {row['comp']} 次\n"
+                            f"{row['capacity']}\n等待工具事件 {row['pending']}    接续结果 {row['results']}    待核计划 {row['todo']}\n"
                             f"模型    {row['model']}\n会话 ID    {tid}", parent=self.root)
 
     def show_detail(self, event=None):
         row = self.rows.get(self.selected())
         if row and row.get("retry_key") and self.cancel is not None and not self.stopping() and not self.external:
+            self.retry_btn.configure(text=row["retry_label"])
             self.retry_btn.grid()
         else:
             self.retry_btn.grid_remove()
         threshold = self.external_config.threshold if self.external_config else self.values["threshold"]
         if row:
             hint = row["hint"]
-            if row["urgent"] and not row["sub"] and row["status"] not in ("需手动确认", "等待压缩", "压缩收尾中", "已暂停"):
-                hint += " 已达预警值。若提示无法访问工作区，请核对实际工具错误和压缩记录。"
             if row["invalid"]:
                 hint = f"已跳过 {row['invalid']} 行损坏记录。" + hint
             self.fit_title()
-            self.count.configure(text=f"{row['count']} / {threshold}", fg=AMBER if row["urgent"] else GREEN)
-            self.progress.configure(value=min(100, row["count"] * 100 / threshold))
+            if row["basis"] == "tokens":
+                label = f"{row['ratio']:.1f}% / {row['target']}%"
+                value = row["ratio"]
+                if row["capacity"] not in hint:
+                    hint = row["capacity"] + "。" + hint
+            elif row["basis"] == "missing":
+                label, value = "等待用量", 0
+            else:
+                label, value = f"{row['count']} / {threshold} 次", row["count"] * 100 / threshold
+            self.count.configure(text=label, fg=AMBER if row["urgent"] else GREEN)
+            self.progress.configure(value=min(100, value))
             self.hint.configure(text=hint)
         else:
             self.focus_name.configure(text="等待会话记录" if self.last_refresh else "正在读取会话…")
@@ -458,8 +491,9 @@ class Panel:
         queue = self.retry_requests
         if not row or not row.get("retry_key") or self.cancel is None or self.stopping() or self.external:
             return
-        if not messagebox.askyesno("重试压缩并继续", f"{row['name']}\n\n请确认原任务仍然中断，且没有手动发起压缩。"
-                                   "监控将再次核对这条会话，压缩成功后发送一次继续指令。确定重试吗？",
+        label = row["retry_label"]
+        if not messagebox.askyesno(label, f"{row['name']}\n\n请确认这条会话仍然中断，且没有手动发起压缩。"
+                                   f"监控将再次核对原会话。确定{label}吗？",
                                    parent=self.root, default="no"):
             return
         # 对话框打开期间可能已经切换了选中项、任务或监控实例。
@@ -510,9 +544,22 @@ class Panel:
         self.error = "操作未完成，请查看运行日志。"
         self.render_controls()
 
+    def metrics(self):
+        report = ac.monitor_health.summary(ac.LOG_FILE)
+        messagebox.showinfo("本机运行统计", ac.monitor_health.describe(report), parent=self.root)
+
     def open_log(self):
         if os.path.isfile(ac.LOG_FILE):
-            os.startfile(ac.LOG_FILE)
+            if os.name == "nt":
+                os.startfile(ac.LOG_FILE)
+            else:
+                win = tk.Toplevel(self.root)
+                win.title("本机运行日志")
+                body = tk.Text(win, wrap="word")
+                body.pack(fill="both", expand=True)
+                body.insert("1.0", Path(ac.LOG_FILE).read_text(encoding="utf8", errors="replace")[-50000:])
+                body.see("end")
+                body.configure(state="disabled")
         else:
             messagebox.showinfo(TITLE, "暂无运行日志。首次启动监控后会自动生成。", parent=self.root)
 
@@ -536,56 +583,80 @@ class Panel:
         viewport.create_window(0, 0, window=body, anchor="nw")
         threshold = tk.StringVar(value=str(self.values["threshold"]))
         idle = tk.StringVar(value=str(self.values["idle"]))
-        port = tk.StringVar(value=str(self.values["cdp_port"]))
         count_only = tk.BooleanVar(value=self.values["count_only"])
         resume = tk.BooleanVar(value=self.values["resume_after_compact"])
         switch = tk.BooleanVar(value=self.values["switch_threads"])
         move = tk.BooleanVar(value=self.values["allow_mouse_move"])
         self.label(body, "监控设置", 13, INK, True).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0,p(12)))
-        for idx, (name, var) in enumerate((("压缩阈值（次）", threshold), ("会话空闲时间（秒）", idle),
-                                           ("CDP 调试端口", port)), 1):
+        for idx, (name, var) in enumerate((("响应次数阈值", threshold), ("会话空闲时间（秒）", idle)), 1):
             self.label(body, name).grid(row=idx, column=0, sticky="w", pady=p(7))
             ttk.Entry(body, textvariable=var, font=(FONT, 10), width=10, justify="right").grid(row=idx, column=1, sticky="e")
+
+        advanced = tk.Frame(body, bg=PAPER)
+        advanced.grid(row=3, column=0, columnspan=2, sticky="ew")
+        advanced.columnconfigure(0, weight=1)
+        numbers = {}
+        choices = {}
+        for index, (key, title, low, high) in enumerate((
+                ("context_percent", "上下文触发线（%）", 1, 100), ("urgent_percent", "紧急提醒（%）", 1, 100),
+                ("native_workers", "原生并行会话数", 1, 8))):
+            self.label(advanced, title).grid(row=index, column=0, sticky="w", pady=p(5))
+            numbers[key] = tk.StringVar(value=str(self.values[key]))
+            ttk.Spinbox(advanced, from_=low, to=high, textvariable=numbers[key], font=(FONT, 10),
+                        width=9, justify="right").grid(row=index, column=1, sticky="e")
+        for index, (key, title, mapping) in enumerate((("threshold_mode", "阈值方式", MODES),
+                ("trigger", "连接方式", CHANNELS), ("workspace_recovery", "工作区恢复", RECOVERY)), 3):
+            self.label(advanced, title).grid(row=index, column=0, sticky="w", pady=p(5))
+            box = ttk.Combobox(advanced, values=list(mapping.values()), state="readonly", width=18, font=(FONT, 10))
+            box.current(list(mapping).index(self.values[key]))
+            box.grid(row=index, column=1, sticky="e")
+            choices[key] = (box, list(mapping))
+        self.label(advanced, "自动模式按占用率判断，并保留响应次数保护。\n原生服务只操作当前账号已加载的会话。", 9, MUTED,
+                   justify="left").grid(row=6, column=0, columnspan=2, sticky="w", pady=p(6))
 
         def launch():
             if self.launching:
                 return
-            try:
-                number = int(port.get())
-                if not cdp_compact.valid_port(number):
-                    raise ValueError
-            except ValueError:
-                messagebox.showwarning(TITLE, "CDP 调试端口请输入 1 到 65535 的整数。", parent=win)
-                return
             self.launching = True
             self.launch_button.configure(state="disabled", text="正在检查 Codex…")
-            threading.Thread(target=launch_background, args=(self.events, number), name="launch-codex", daemon=True).start()
+            threading.Thread(target=launch_background, args=(self.events,), name="launch-codex", daemon=True).start()
 
+        self.label(body, f"当前实例 · {ac.PROFILE.label}", 10, INK, True).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(p(10), p(3)))
         self.launch_button = self.button(body, "用后台模式启动 Codex", launch)
+        if os.name != "nt":
+            self.launch_button.configure(state="disabled")
         if self.launching:
             self.launch_button.configure(state="disabled", text="正在检查 Codex…")
-        self.launch_button.grid(row=4, column=0, columnspan=2, sticky="w", pady=(p(4), p(6)))
-        self.label(body, "按钮启动默认实例。副账号请用独立启动脚本。\n默认 19222，副账号可用 19223。修改后请保存。\n调试端口只供本机使用，请勿转发或共享。",
-                   9, MUTED, justify="left").grid(row=5, column=0, columnspan=2, sticky="w")
+        self.launch_button.grid(row=5, column=0, columnspan=2, sticky="w", pady=(p(4), p(6)))
+        self.label(body, "仅 Windows 后台直连需要特殊启动方式。原生服务无需\n调试连接。只在可信电脑上启用后台直连。",
+                   9, MUTED, justify="left").grid(row=6, column=0, columnspan=2, sticky="w")
         resume_box = ttk.Checkbutton(body, text="达到阈值时中断运行中的任务，压缩后自动继续", variable=resume)
-        resume_box.grid(row=6, column=0, columnspan=2, sticky="w", pady=(p(10), p(5)))
-        self.label(body, "停止可能打断工具执行。启用后也会尝试修复零工具回合\n的工作区访问报错。确认压缩后只发一次继续指令。",
-                   9, MUTED, justify="left").grid(row=7, column=0, columnspan=2, sticky="w")
+        resume_box.grid(row=7, column=0, columnspan=2, sticky="w", pady=(p(10), p(5)))
+        self.label(body, "等待本轮响应和工具结果，压缩后只发一次继续指令。\n出现重复操作或缺少结果时提醒核对。",
+                   9, MUTED, justify="left").grid(row=8, column=0, columnspan=2, sticky="w")
         switch_box = ttk.Checkbutton(body, text="自动切到达标会话", variable=switch)
-        switch_box.grid(row=8, column=0, columnspan=2, sticky="w", pady=(p(10), p(5)))
+        switch_box.grid(row=9, column=0, columnspan=2, sticky="w", pady=(p(10), p(5)))
         self.label(body, "后台直连仅在页面内切换。兼容模式可能将 Codex 带到\n前台。关闭此项后请自行打开目标会话。", 9, MUTED,
-                   justify="left").grid(row=9, column=0, columnspan=2, sticky="w")
+                   justify="left").grid(row=10, column=0, columnspan=2, sticky="w")
 
         move_box = ttk.Checkbutton(body, text="兼容模式允许移动鼠标，点击、拖拽或打字时暂缓", variable=move)
-        move_box.grid(row=10, column=0, columnspan=2, sticky="w", pady=(p(10), p(5)))
+        move_box.grid(row=11, column=0, columnspan=2, sticky="w", pady=(p(10), p(5)))
+        subagents = tk.BooleanVar(value=self.values["compact_subagents"])
+        notify = tk.BooleanVar(value=self.values["notify"])
+        child_box = ttk.Checkbutton(body, text="允许原生服务压缩已空闲的子代理", variable=subagents)
+        child_box.grid(row=13, column=0, columnspan=2, sticky="w", pady=p(5))
+        ttk.Checkbutton(body, text="异常时播放本地提示音", variable=notify).grid(
+            row=14, column=0, columnspan=2, sticky="w", pady=p(5))
 
         def update_mode():
+            child_box.configure(state="disabled" if count_only.get() else "normal")
             resume_box.configure(state="disabled" if count_only.get() else "normal")
             switch_box.configure(state="disabled" if count_only.get() else "normal")
             move_box.configure(state="disabled" if count_only.get() else "normal")
 
         ttk.Checkbutton(body, text="仅计数，不操作 Codex 窗口", variable=count_only, command=update_mode).grid(
-            row=11, column=0, columnspan=2, sticky="w", pady=(p(10), p(14)))
+            row=12, column=0, columnspan=2, sticky="w", pady=(p(10), p(14)))
         update_mode()
 
         def dismiss():
@@ -594,9 +665,14 @@ class Panel:
             win.destroy()
 
         def restore():
+            for key, var in numbers.items():
+                var.set(str(DEFAULTS[key]))
+            for key, (box, keys) in choices.items():
+                box.current(keys.index(DEFAULTS[key]))
+            subagents.set(DEFAULTS["compact_subagents"])
+            notify.set(DEFAULTS["notify"])
             threshold.set(str(DEFAULTS["threshold"]))
             idle.set(str(DEFAULTS["idle"]))
-            port.set(str(DEFAULTS["cdp_port"]))
             count_only.set(False)
             resume.set(DEFAULTS["resume_after_compact"])
             switch.set(DEFAULTS["switch_threads"])
@@ -607,9 +683,11 @@ class Panel:
             try:
                 values = dict(self.values, threshold=int(threshold.get()), idle=int(idle.get()),
                               count_only=count_only.get(), resume_after_compact=resume.get(), switch_threads=switch.get(),
-                              allow_mouse_move=move.get(), cdp_port=int(port.get()))
+                              allow_mouse_move=move.get(), compact_subagents=subagents.get(), notify=notify.get())
+                values.update({key: int(var.get()) for key, var in numbers.items()})
+                values.update({key: keys[box.current()] for key, (box, keys) in choices.items()})
             except ValueError:
-                messagebox.showwarning(TITLE, "阈值、空闲秒数和 CDP 端口需要填写整数。", parent=win)
+                messagebox.showwarning(TITLE, "阈值和空闲秒数需要填写整数。", parent=win)
                 return
             if self.save_settings(values):
                 dismiss()

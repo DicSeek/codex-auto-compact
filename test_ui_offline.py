@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import auto_compact as ac
 
@@ -381,7 +381,8 @@ Write-Result 'VISIBLE'
         escaped = "".join(r"\u" + name.encode("utf-16-be")[i:i + 2].hex()
                           for i in range(0, len(name.encode("utf-16-be")), 2))
         self.script.write_text(fixture, encoding="ascii")
-        with patch.object(ac, "UI_SCRIPT", str(self.script)):
+        with patch.object(ac, "UI_SCRIPT", str(self.script)), patch.object(ac, "running_instances", return_value={1: self.root}), \
+                patch.object(ac, "PROFILE", Mock(web_dir=self.root)):
             code, doc = ac.run_ui(["-ExpectNameEsc", escaped, "-ListTitles"])
         self.assertEqual(code, "VISIBLE")
         self.assertEqual(json.loads(doc), [name])
@@ -495,7 +496,7 @@ public static class FakeButtonHit {
 """ + self.section("$script:docName =", "function Write-Result") + self.section(
             "$sendNames =", "function Find-Controls") + self.section(
             "function Test-Rollout", "function Test-CompactItem") + self.section(
-            "function Invoke-ComposerButton", "function Start-Compact") + r"""
+            "function Invoke-GoalResume", "function Start-Compact") + r"""
 $hwnd = 17
 $win = @{Current=@{IsOffscreen=$false}}
 $script:docName = 'demo'
@@ -519,6 +520,29 @@ if ((Invoke-ComposerButton) -ne 'NO-FOCUS') { throw 'occluded control' }
 [FakeButtonHit]::Hit=$send
 $send.Current.Name='Send'
 if ((Invoke-ComposerButton) -ne 'TURN-NOT-RUNNING') { throw 'send is not stop' }
+$Action='ResumeGoal'
+$send.Current.IsEnabled=$false
+function Find-Controls { return $script:goalButtons }
+$script:goalButtons=@()
+if ((Invoke-GoalResume) -ne 'NO-GOAL-BUTTON') { throw 'missing goal' }
+$goalButton=[pscustomobject]@{Current=@{Name='Resume goal'; IsEnabled=$true; IsOffscreen=$false}}
+$script:goalButtons=@($goalButton,$goalButton)
+if ((Invoke-GoalResume) -ne 'AMBIGUOUS') { throw 'duplicate goal' }
+$script:goalButtons=@($goalButton)
+$script:goalClicks=0
+$script:goalPattern=New-Object psobject
+Add-Member -InputObject $script:goalPattern -MemberType ScriptMethod -Name Invoke -Value { $script:goalClicks++ }
+Add-Member -InputObject $goalButton -MemberType ScriptMethod -Name TryGetCurrentPattern -Value {
+  param($pattern,$result)
+  $result.Value=$script:goalPattern
+  return $true
+}
+[CacInput]::Draft='draft'
+if ((Invoke-GoalResume) -ne 'COMPOSER-BUSY') { throw 'goal draft' }
+[CacInput]::Draft=''
+if ((Invoke-GoalResume) -ne 'RESUME-REQUESTED' -or $script:goalClicks -ne 1) { throw 'goal resume' }
+$send.Current.IsEnabled=$true
+$Action='Stop'
 $send.Current.Name=[regex]::Unescape('\u505c\u6b62')
 [CacInput]::Draft='my draft'
 if ((Invoke-ComposerButton) -ne 'COMPOSER-BUSY') { throw 'draft' }

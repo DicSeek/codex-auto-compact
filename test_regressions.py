@@ -16,6 +16,7 @@ from unittest.mock import patch
 import auto_compact as ac
 import rollout_stats
 import verify_count
+from codex_profile import Profile
 from test_state import compacted, complete, msg, rec, started
 
 TID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -43,7 +44,7 @@ class MonitorTests(unittest.TestCase):
                                   LOCK_FILE=str(self.root / "daemon.lock"), STOP_FILE=str(self.root / "daemon.stop"))
         redirect.start()
         self.addCleanup(redirect.stop)
-        offline = patch.object(ac.cdp_compact, "port_open", return_value=False)
+        offline = patch.object(ac, "PROFILE", Profile(self.root, self.root / "Codex", "main"))
         offline.start()
         self.addCleanup(offline.stop)
         quiet = patch.object(ac, "say")
@@ -258,8 +259,10 @@ class MonitorTests(unittest.TestCase):
                 db.execute("insert into threads values (?, null, ?, 1)", (OTHER, name.lower()))
                 db.commit()
         run.return_value = subprocess.CompletedProcess([], 0, "COMPOSER-BUSY doc=" + json.dumps(name)[1:-1] + "\n", "")
-        self.assertEqual(ac.ui_trigger(self.st, self.cfg, None), ("COMPOSER-BUSY", name))
+        with patch.object(ac, "running_instances", return_value={41: ac.PROFILE.web_dir}):
+            self.assertEqual(ac.ui_trigger(self.st, self.cfg, None), ("COMPOSER-BUSY", name))
         args = run.call_args.args[0]
+        self.assertEqual(args[args.index("-BrowserProcessId") + 1], "41")
         self.assertEqual(json.loads('"' + args[args.index("-ExpectNameEsc") + 1] + '"'), name)
         self.assertNotIn("-AllowKeys", args)
         with closing(sqlite3.connect(self.root / "state_10.sqlite")) as db:
@@ -267,6 +270,24 @@ class MonitorTests(unittest.TestCase):
             db.commit()
         self.assertEqual(ac.ui_trigger(self.st, self.cfg, None)[0], "NAME-NOT-UNIQUE")
         run.assert_called_once()
+
+    @patch.object(ac.subprocess, "run")
+    def test_dual_account_ui_only_activates_matching_process(self, run):
+        main = ac.PROFILE
+        account = Profile(self.root / ".codex-account", self.root / "Codex-Account", "account")
+        instances = {41: main.web_dir, 42: account.web_dir}
+        run.return_value = subprocess.CompletedProcess([], 0, "NOT-ON-SCREEN doc=同名", "")
+        with patch.object(ac, "running_instances", return_value=instances):
+            for pid, profile in [(41, main), (42, account)]:
+                with patch.object(ac, "PROFILE", profile):
+                    ac.run_ui(["-SwitchThread", TID])
+                    args = run.call_args.args[0]
+                    self.assertEqual(args[args.index("-BrowserProcessId") + 1], str(pid))
+                    self.assertIn("-ActivateVisible", args)
+                    self.assertNotIn("-SwitchThread", args)
+            instances[43] = main.web_dir
+            self.assertEqual(ac.run_ui([])[0], "AMBIGUOUS")
+            self.assertEqual(run.call_count, 2)
 
     def test_report_tools_reset_at_each_compaction(self):
         self.append(USAGE, [], {"payload": 2}, USAGE, compacted(), USAGE, USAGE, USAGE)
@@ -335,6 +356,8 @@ Write-Output 'PASS draft, attachments, navigation, cleanup, menu matches'
     def test_duplicate_monitor_crash_recovery_and_fast_stop(self):
         shutil.copy2(ac.__file__, self.root / "auto_compact.py")
         shutil.copy2(ac.cdp_compact.__file__, self.root / "cdp_compact.py")
+        for name in ("codex_profile.py", "app_server.py", "compact_policy.py", "monitor_health.py", "native_config.py"):
+            shutil.copy2(Path(ac.HERE) / name, self.root / name)
         command = [sys.executable, "-X", "utf8", "auto_compact.py"]
         stop = command + ["--stop"]
         if os.name == "nt":
@@ -345,7 +368,9 @@ Write-Output 'PASS draft, attachments, navigation, cleanup, menu matches'
                    "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "encoding": "utf8",
                    "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
         monitor = command + ["--trigger", "none", "--poll", "120"]
-        log_path = self.root / "auto_compact.log"
+        prefix = ac.profile_for(self.root).prefix
+        log_path = self.root / (prefix + "auto_compact.log")
+        self.state_file = self.root / (prefix + "state.json")
         for run in (1, 2):
             with subprocess.Popen(monitor, **options) as process:
                 try:
@@ -370,12 +395,12 @@ Write-Output 'PASS draft, attachments, navigation, cleanup, menu matches'
                 finally:
                     if process.poll() is None:
                         process.kill()
-        self.assertFalse(Path(ac.STOP_FILE).exists())
+        self.assertFalse((self.root / (prefix + "daemon.stop")).exists())
         idle = subprocess.run(stop, timeout=10, check=False, **options)
         self.assertEqual(idle.returncode, 0)
         self.assertIn("not running", idle.stdout)
         if os.name == "nt":
-            self.assertFalse(Path(ac.LOCK_FILE).exists())
+            self.assertFalse((self.root / (prefix + "daemon.lock")).exists())
             start = ["cmd.exe", "/d", "/c", "Start_Auto_Compact.bat"]
             result = subprocess.run(start + ["--status"], timeout=10, check=False, **options)
             self.assertEqual(result.returncode, 0)

@@ -14,6 +14,7 @@ from threading import Event
 from unittest.mock import patch
 
 import auto_compact as ac
+from codex_profile import Profile
 from test_regressions import OTHER, TID, USAGE, encode
 from test_state import compacted, complete, msg, rec, started
 
@@ -40,7 +41,7 @@ class IsolatedMonitor(unittest.TestCase):
                            LOCK_FILE=str(self.root / "daemon.lock"), STOP_FILE=str(self.root / "daemon.stop"),
                            LOG_FILE=str(self.root / "test.log"), UI_SCRIPT=str(self.root / "stub.ps1")),
             patch.object(ac, "say"),
-            patch.object(ac.cdp_compact, "port_open", return_value=False),
+            patch.object(ac, "PROFILE", Profile(self.root, self.root / "Codex", "main")),
         ]:
             context.start()
             self.addCleanup(context.stop)

@@ -1,4 +1,4 @@
-"""Codex 桌面端的本机 CDP 通道。只连接指定回环端口，不使用代理或系统输入。"""
+"""Codex 桌面端的本机 CDP 通道。从用户数据目录发现浏览器端点。"""
 import base64
 import hashlib
 import json
@@ -7,11 +7,14 @@ import re
 import socket
 import struct
 import time
-from contextlib import ExitStack, closing, suppress
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
+import compact_policy
+
 HOST = "127.0.0.1"
-DEFAULT_PORT = 19222
 IO_TIMEOUT = 5.0
 CONNECT_TIMEOUT = 0.25
 ACTION_TIMEOUT = 15.0
@@ -20,6 +23,9 @@ EFFECT_TIMEOUT = 3.0
 MAX_MESSAGE = 4 * 1024 * 1024
 GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 THREAD = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+BROWSER_PATH = re.compile(r"/devtools/browser/" + THREAD.pattern)
+DISCOVERY_FILE = "DevToolsActivePort"
+MAX_DISCOVERY = 256
 RESUME_TEXT = ("请从刚才中断的位置继续完成原任务。先实际读取工作目录，核对进度和仍在运行的操作，避免重复执行。"
                "如果访问失败，请报告具体操作和错误，区分本地工作区与部署环境。如原任务已完成或已取消，请不要重新执行。")
 COMMAND = "/compact"
@@ -49,17 +55,52 @@ def _connect(port, deadline):
     return socket.create_connection((HOST, port), timeout=min(CONNECT_TIMEOUT, _remaining(deadline)))
 
 
-def port_open(port):
-    """仅用于决定能否降级。已连上的端口即使响应异常也不可再操作其他窗口。"""
+@dataclass(frozen=True)
+class Endpoint:
+    port: int
+    path: str
+
+    @property
+    def fingerprint(self):
+        # A browser restart can reuse the port. Persist only a digest of the handshake.
+        return hashlib.blake2s(f"{self.port}{self.path}".encode("ascii"), digest_size=16).hexdigest()
+
+
+def discover(web_dir):
+    """Return the selected profile's endpoint. Treat incomplete or invalid files as unavailable."""
+    if web_dir is None:
+        return None
     try:
-        with _connect(port, time.monotonic() + CONNECT_TIMEOUT):
-            return True
+        with (Path(web_dir) / DISCOVERY_FILE).open("rb") as file:
+            data = file.read(MAX_DISCOVERY + 1)
+        if len(data) > MAX_DISCOVERY:
+            return None
+        lines = data.decode("ascii").splitlines()
+        if len(lines) != 2 or not re.fullmatch(r"[0-9]{1,5}", lines[0]):
+            return None
+        port, path = int(lines[0]), lines[1]
+        if valid_port(port) and BROWSER_PATH.fullmatch(path):
+            return Endpoint(port, path)
     except (OSError, ValueError):
+        pass
+    return None
+
+
+def discovery_present(web_dir):
+    """A present but unreadable handshake must not enable an unbound fallback."""
+    if web_dir is None:
         return False
+    try:
+        (Path(web_dir) / DISCOVERY_FILE).stat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
 
 
 class _Wire:
-    """HTTP 发现和 WS 升级共用缓冲区。即使对方持续滴发字节，也有总截止时间。"""
+    """Keep any frames buffered during the upgrade and enforce a total deadline."""
     def __init__(self, port, deadline):
         self.port = port
         self.deadline = deadline
@@ -87,9 +128,10 @@ class _Wire:
         del self.buf[:n]
         return data
 
-    def request(self, path, upgrade=None):
-        headers = upgrade or "Connection: close\r\n"
-        self.send(f"GET {path} HTTP/1.1\r\nHost: {HOST}:{self.port}\r\n{headers}\r\n".encode("ascii"))
+    def upgrade(self, path, key):
+        self.send((f"GET {path} HTTP/1.1\r\nHost: {HOST}:{self.port}\r\n"
+                   f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                   "Sec-WebSocket-Version: 13\r\n\r\n").encode("ascii"))
         while b"\r\n\r\n" not in self.buf:
             data = self.recv()
             if not data or len(self.buf) > 16384:
@@ -99,60 +141,28 @@ class _Wire:
         if end > 16384:
             raise CDPError("oversize HTTP header")
         lines = self.take(end + 4).decode("latin1").split("\r\n")
-        expected = "101" if upgrade else "200"
-        if not re.match(r"HTTP/1\.[01] " + expected + r"(?: |$)", lines[0]):
+        if not re.match(r"HTTP/1\.[01] 101(?: |$)", lines[0]):
             raise CDPError("unexpected HTTP status")  # 不跟随重定向。
         result = {}
         for line in lines[1:-2]:
             key, sep, value = line.partition(":")
             key = key.lower()
-            if not sep or (key in result and key in ("content-length", "sec-websocket-accept")):
+            if not sep or key in result:
                 raise CDPError("bad HTTP header")
             result[key] = value.strip()
         return result
 
 
-def _get_json(port, path, deadline):
-    # Chromium 的发现端点要求 HTTP/1.1。支持 Content-Length 或 Connection: close 后的 EOF。
-    with closing(_Wire(port, deadline)) as wire:
-        headers = wire.request(path)
-        if "transfer-encoding" in headers:
-            raise CDPError("unexpected HTTP encoding")
-        if "content-length" in headers:
-            size = int(headers["content-length"])
-            if not 0 < size <= MAX_MESSAGE:
-                raise CDPError("invalid JSON response length")
-            return json.loads(wire.take(size))
-        while len(wire.buf) <= MAX_MESSAGE:
-            chunk = wire.recv()
-            if not chunk:
-                return json.loads(wire.buf)
-            wire.buf.extend(chunk)
-        raise CDPError("oversize JSON response")
-
-
-def _ws_path(url, port):
-    # 只接受所选端口发布的页面端点，拒绝外部地址、其他实例和浏览器级端点。
-    if not isinstance(url, str) or not url.startswith(f"ws://{HOST}:{port}/devtools/page/"):
-        raise CDPError("not a local page WebSocket")
-    path = url[len(f"ws://{HOST}:{port}"):]
-    if not re.fullmatch(r"/devtools/page/[A-Za-z0-9_-]+", path):
-        raise CDPError("invalid page endpoint")
-    return path
-
-
-class CDP:
-    """单请求、单页面的 RFC 6455 文本客户端。无需后台接收线程。"""
-    def __init__(self, url, port, deadline=None):
-        path = _ws_path(url, port)
-        self.limit = deadline if deadline is not None else float("inf")
+class LocalWebSocket:
+    """Bounded RFC 6455 text transport for local CDP or the Codex control socket."""
+    def __init__(self, wire, path, deadline):
+        self.limit = deadline
         self.sequence = 0
         self.closed = False
-        self.wire = _Wire(port, min(self.limit, time.monotonic() + IO_TIMEOUT))
+        self.wire = wire
         try:
             nonce = base64.b64encode(os.urandom(16))
-            reply = self.wire.request(path, "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                                      f"Sec-WebSocket-Key: {nonce.decode('ascii')}\r\nSec-WebSocket-Version: 13\r\n")
+            reply = self.wire.upgrade(path, nonce.decode("ascii"))
             expected = base64.b64encode(hashlib.sha1(nonce + GUID).digest()).decode("ascii")
             if (reply.get("sec-websocket-accept") != expected or reply.get("upgrade", "").lower() != "websocket"
                     or "upgrade" not in [v.strip() for v in reply.get("connection", "").lower().split(",")]
@@ -206,7 +216,7 @@ class CDP:
                 self.closed = True
                 with suppress(OSError):
                     self._send(8, payload if size != 1 else struct.pack("!H", 1002))
-                raise CDPError("page WebSocket closed")
+                raise CDPError("browser WebSocket closed")
             if opcode == 9:
                 self._send(10, payload)
                 continue
@@ -219,22 +229,53 @@ class CDP:
             if final:
                 return json.loads(data.decode("utf8"))
 
-    def call(self, method, params=None, timeout=IO_TIMEOUT):
+class CDP(LocalWebSocket):
+    """Browser and its flat target sessions."""
+    def __init__(self, endpoint, deadline=None):
+        if (not isinstance(endpoint, Endpoint) or not valid_port(endpoint.port)
+                or not isinstance(endpoint.path, str) or not BROWSER_PATH.fullmatch(endpoint.path)):
+            raise CDPError("invalid local browser endpoint")
+        limit = deadline if deadline is not None else float("inf")
+        super().__init__(_Wire(endpoint.port, min(limit, time.monotonic() + IO_TIMEOUT)), endpoint.path, limit)
+
+    def call(self, method, params=None, timeout=IO_TIMEOUT, *, session=None):
         if self.closed:
             raise CDPError("closed WebSocket")
         self.wire.deadline = min(self.limit, time.monotonic() + timeout)
         self.sequence += 1
         body = {"id": self.sequence, "method": method, "params": params or {}}
+        if session is not None:
+            body["sessionId"] = session
         self._send(1, json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf8"))
         while True:
             reply = self._message()
             if not isinstance(reply, dict):
                 raise CDPError("invalid CDP reply")
-            if reply.get("id") != self.sequence:
+            if session is not None and reply.get("method") == "Target.detachedFromTarget":
+                event = reply.get("params")
+                if isinstance(event, dict) and event.get("sessionId") == session:
+                    raise CDPError("target session detached")
+            if reply.get("id") != self.sequence or reply.get("sessionId") != session:
                 continue  # 异步事件或旧请求的迟到响应。
             if "error" in reply or not isinstance(reply.get("result"), dict):
                 raise CDPError("CDP method failed: " + method)
             return reply["result"]
+
+    def attach(self, target_id):
+        reply = self.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})
+        session = reply.get("sessionId")
+        if not isinstance(session, str) or not session:
+            raise CDPError("invalid target session")
+        return _Page(self, session)
+
+
+class _Page:
+    def __init__(self, browser, session):
+        self.browser = browser
+        self.session = session
+
+    def call(self, method, params=None, timeout=IO_TIMEOUT):
+        return self.browser.call(method, params, timeout, session=self.session)
 
     def evaluate(self, expression, timeout=IO_TIMEOUT):
         reply = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True}, timeout)
@@ -254,29 +295,40 @@ def _main_url(url):
     return not any(re.match(r"^/(?:avatar-overlay|spotlight|devtools)(?:[/?#]|$)", route) for route in routes)
 
 
-def pages(port, deadline=None):
-    targets = _get_json(port, "/json/list", deadline if deadline is not None else time.monotonic() + IO_TIMEOUT)
+def pages(browser):
+    targets = browser.call("Target.getTargets").get("targetInfos")
     if not isinstance(targets, list):
         raise CDPError("invalid page list")
-    urls = []
+    ids = []
     for page in targets:
         if not isinstance(page, dict) or page.get("type") != "page" or not _main_url(page.get("url")):
             continue
-        url = page.get("webSocketDebuggerUrl")
-        _ws_path(url, port)
-        urls.append(url)
-    return urls
+        target = page.get("targetId")
+        if not isinstance(target, str) or not target or target in ids:
+            raise CDPError("invalid page target ID")
+        ids.append(target)
+    return ids
 
 
-def cdp_status(port=DEFAULT_PORT):
+def cdp_status(endpoint):
     try:
-        deadline = time.monotonic() + 1.5
-        info = _get_json(port, "/json/version", deadline)
-        if not isinstance(info, dict) or not isinstance(info.get("Browser"), str) or not info["Browser"]:
-            raise CDPError("invalid version")
-        return {"ok": True, "browser": info["Browser"], "pages": len(pages(port, deadline))}
+        with CDP(endpoint, time.monotonic() + 1.5) as browser:
+            return {"ok": True, "pages": len(pages(browser))}
     except ERRORS:
-        return {"ok": False, "browser": "", "pages": 0}
+        return {"ok": False, "pages": 0}
+
+
+def refused(endpoint):
+    """A stale handshake needs an explicit local refusal, never just a slow or unknown page."""
+    if not isinstance(endpoint, Endpoint) or not valid_port(endpoint.port):
+        return False
+    try:
+        with socket.create_connection((HOST, endpoint.port), timeout=2.75):
+            return False
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        return False
 
 
 # 桌面版可能一直停留在 /index.html。initialRoute 只代表启动意图，绝不能用来确认当前会话。
@@ -445,6 +497,17 @@ _DOM = "(({op, path, dest, marker, text}) => {" + _SURFACE + r"""
     stop[0].click(); return 'STOP-REQUESTED-UI';
   }
   if (stop.length) return 'TURN-RUNNING';
+  if (op === 'resumegoal') {
+    if (draft()) return 'COMPOSER-BUSY';
+    // 桌面版会把整个输入区放在时间线内。只认当前可见编辑器所属的目标按钮。
+    const root = editor.closest('[data-codex-composer-root]');
+    const goals = all('button').filter(b => root && b.closest('[data-codex-composer-root]') === root &&
+      enabled(b) && /^(resume goal|恢复目标)$/i.test(label(b)) &&
+      !b.closest('article,[data-message-id],nav,aside,[role=dialog],[contenteditable=true]'));
+    if (!goals.length) return 'NO-GOAL-BUTTON';
+    if (goals.length !== 1) return 'AMBIGUOUS';
+    goals[0].click(); return 'RESUME-REQUESTED';
+  }
   if (op === 'focus' || op === 'verifyInput') {
     if (draft()) return 'COMPOSER-BUSY';
     if (!buttons.length) return 'NO-SEND-BUTTON';
@@ -502,7 +565,7 @@ _DOM = "(({op, path, dest, marker, text}) => {" + _SURFACE + r"""
 
 def _location(page, skip_auxiliary=False):
     loc = page.evaluate(_LOCATION)
-    # /json/list 中的辅助页有时也只显示 index.html，实际路由在页面加载后才可见。
+    # 目标列表中的辅助页有时只显示 index.html，实际路由在页面加载后才可见。
     if skip_auxiliary and isinstance(loc, dict):
         href = loc.get("href")
         if isinstance(href, str) and href.startswith("app://-/") and not _main_url(href):
@@ -555,9 +618,9 @@ def _poll(check, timeout, pending):
     return code
 
 
-def _operate(page, path, action, guard):
+def _operate(page, path, action, guard, resume_text=RESUME_TEXT):
     marker = "__auto_compact_" + os.urandom(12).hex()
-    text = RESUME_TEXT if action == "Resume" else COMMAND
+    text = resume_text if action == "Resume" else COMMAND
     focused = inserted = attempted = False
     result = "CDP-UNAVAILABLE"
 
@@ -577,7 +640,7 @@ def _operate(page, path, action, guard):
 
     def run():
         nonlocal focused, inserted
-        if action == "Stop":
+        if action in ("Stop", "ResumeGoal"):
             return click(IO_TIMEOUT)
         focused = True
         code = guard() or step("focus")
@@ -631,13 +694,13 @@ def _operate(page, path, action, guard):
     return result
 
 
-def execute(st, action="Compact", *, port=DEFAULT_PORT, stop_file, switch=False, stopping=None):
-    """仅操作指定端口内唯一匹配的本地 UUID。切换后本轮不再操作编辑器。"""
+def execute(st, action="Compact", *, endpoint, stop_file, switch=False, stopping=None):
+    """仅操作同一浏览器内唯一匹配的本地 UUID。切换后本轮不再操作编辑器。"""
     tid = st.get("thread_id")
     if (not isinstance(tid, str) or not THREAD.fullmatch(tid) or st.get("identity_conflict")
             or not os.path.basename(st["path"]).lower().endswith(tid + ".jsonl")):
         return "ID-MISMATCH"
-    if action not in ("Compact", "Resume", "Stop"):
+    if action not in ("Compact", "Resume", "ResumeGoal", "Stop"):
         return "SCRIPT-ERROR"
 
     def guard():
@@ -658,10 +721,10 @@ def execute(st, action="Compact", *, port=DEFAULT_PORT, stop_file, switch=False,
     dest = "/local/" + tid
     deadline = time.monotonic() + ACTION_TIMEOUT
     try:
-        with ExitStack() as stack:
+        with CDP(endpoint, deadline) as browser:
             candidates = []
-            for url in pages(port, deadline):
-                page = stack.enter_context(CDP(url, port, deadline))
+            for target in pages(browser):
+                page = browser.attach(target)
                 loc = _location(page, skip_auxiliary=True)
                 if loc is not None:
                     candidates.append((page, loc))
@@ -669,7 +732,8 @@ def execute(st, action="Compact", *, port=DEFAULT_PORT, stop_file, switch=False,
             if any(loc["path"] is None for _, loc in candidates):
                 return "CDP-IDENTITY"
             if len(matches) == 1:
-                return guard() or _operate(matches[0], dest, action, guard)
+                message = compact_policy.resume_message(st, RESUME_TEXT) if action == "Resume" else RESUME_TEXT
+                return guard() or _operate(matches[0], dest, action, guard, message)
             if not candidates:
                 return "NO-WINDOW"
             if len(matches) > 1 or (switch and len(candidates) > 1):

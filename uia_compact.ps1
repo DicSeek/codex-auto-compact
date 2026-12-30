@@ -1,11 +1,14 @@
 param(
+  [ValidatePattern('^(?:[0-9]{1,6},){3}[0-9]{1,6}$')][string]$Checkpoint = '',
   [string]$ExpectNameEsc = '',
   [string]$Rollout = '',
   [long]$ExpectedSize = -1,
   [long]$ExpectedWriteTime = -1,
   [string]$StopFile = '',
+  [int]$BrowserProcessId = 0,
   [string]$SwitchThread = '',
-  [ValidateSet('Compact','Stop','Resume')][string]$Action = 'Compact',
+  [switch]$SidebarOnly,
+  [ValidateSet('Compact','Stop','Resume','ResumeGoal')][string]$Action = 'Compact',
   [switch]$DryRun,
   [switch]$ListTitles,
   [switch]$ProbeSet,
@@ -216,6 +219,9 @@ public static class CacInput {
 $script:docName = ''
 $script:ownInputTick = $null
 $script:resumeText = [regex]::Unescape('\u8bf7\u4ece\u521a\u624d\u4e2d\u65ad\u7684\u4f4d\u7f6e\u7ee7\u7eed\u5b8c\u6210\u539f\u4efb\u52a1\u3002\u5148\u5b9e\u9645\u8bfb\u53d6\u5de5\u4f5c\u76ee\u5f55\uff0c\u6838\u5bf9\u8fdb\u5ea6\u548c\u4ecd\u5728\u8fd0\u884c\u7684\u64cd\u4f5c\uff0c\u907f\u514d\u91cd\u590d\u6267\u884c\u3002\u5982\u679c\u8bbf\u95ee\u5931\u8d25\uff0c\u8bf7\u62a5\u544a\u5177\u4f53\u64cd\u4f5c\u548c\u9519\u8bef\uff0c\u533a\u5206\u672c\u5730\u5de5\u4f5c\u533a\u4e0e\u90e8\u7f72\u73af\u5883\u3002\u5982\u539f\u4efb\u52a1\u5df2\u5b8c\u6210\u6216\u5df2\u53d6\u6d88\uff0c\u8bf7\u4e0d\u8981\u91cd\u65b0\u6267\u884c\u3002')
+if ($Checkpoint) {
+  $script:resumeText += "`n" + [regex]::Unescape('\u63a5\u7eed\u68c0\u67e5\u70b9\uff08\u7528\u6237\u8f93\u5165\u3001\u5df2\u5b8c\u6210\u8ba1\u5212\u9879\u3001\u5f85\u529e\u8ba1\u5212\u9879\u3001\u5df2\u8fd4\u56de\u6210\u529f\u7684\u5de5\u5177\u8c03\u7528\uff09=') + $Checkpoint + [regex]::Unescape('\u3002\u8bf7\u9010\u9879\u6838\u5bf9\u539f\u59cb\u8981\u6c42\u548c\u8ba1\u5212\uff0c\u5148\u9a8c\u8bc1\u5df2\u6709\u7ed3\u679c\uff0c\u518d\u6267\u884c\u7f3a\u9879\u3002\u63d0\u4f9b\u9a8c\u8bc1\u7ed3\u679c\uff0c\u660e\u786e\u4ecd\u672a\u5b8c\u6210\u6216\u65e0\u6cd5\u6838\u5b9e\u7684\u90e8\u5206\u3002')
+}
 function Write-Result([string]$Code) {
   $sb = New-Object System.Text.StringBuilder
   foreach ($c in $script:docName.ToCharArray()) {
@@ -459,6 +465,31 @@ function Invoke-CommandMenu {
   return $code
 }
 
+function Invoke-GoalResume {
+  $reason = Test-EmptyComposer
+  if ($reason) { return $reason }
+  $targets = @(Find-Controls $doc $control::Button | Where-Object {
+    -not $_.Current.IsOffscreen -and $_.Current.IsEnabled -and
+    $_.Current.Name -match '^(Resume goal|\u6062\u590d\u76ee\u6807)$'
+  })
+  if (!$targets.Count) { return 'NO-GOAL-BUTTON' }
+  if ($targets.Count -ne 1) { return 'AMBIGUOUS' }
+  $button = $targets[0]
+  $invoke = $null
+  if (-not $button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+    return 'NO-GOAL-BUTTON'
+  }
+  if (-not [CacInput]::Idle(3000)) { return 'USER-ACTIVE' }
+  if ([CacInput]::GetForegroundWindow() -ne $hwnd) { return 'NO-FOREGROUND' }
+  $reason = Test-EmptyComposer
+  if ($reason) { return $reason }
+  if ($button.Current.IsOffscreen -or -not $button.Current.IsEnabled -or
+      $button.Current.Name -notmatch '^(Resume goal|\u6062\u590d\u76ee\u6807)$') { return 'NO-GOAL-BUTTON' }
+  $script:clickAttempted = $true
+  try { $invoke.Invoke() } catch { return 'ACTION-UNCERTAIN' }
+  return 'RESUME-REQUESTED'
+}
+
 function Invoke-ComposerButton {
   if ($Action -notin @('Stop','Resume')) { return 'SCRIPT-ERROR' }
   if ([CacInput]::GetForegroundWindow() -ne $hwnd) { return 'NO-FOREGROUND' }
@@ -549,6 +580,7 @@ function Invoke-Resume {
 }
 
 function Test-SwitchOptions {
+  if ($SidebarOnly -and (-not $SwitchThread -or $BrowserProcessId -le 0)) { return 'ID-MISMATCH' }
   if ($ActivateVisible -and ($SwitchThread -or $AllowKeys -or $DryRun -or $ProbeSet -or $ListTitles -or
       -not $ExpectNameEsc -or -not $Rollout -or -not $StopFile -or $ExpectedSize -le 0 -or $ExpectedWriteTime -le 0)) {
     return 'ID-MISMATCH'
@@ -596,6 +628,57 @@ function Open-ThreadLink([string]$Id) {
   } catch { return 'OPEN-FAILED' }
 }
 
+function Get-SidebarSection($Row) {
+  # The same chat can appear both under its project and in the recent list.
+  # Count list-item ancestors only within the actual navigation pane.
+  if ($null -eq $walker) { return 0 }
+  $node = $Row
+  $depth = 0
+  for ($i = 0; $i -lt 16; $i++) {
+    $node = $walker.GetParent($node)
+    if ($null -eq $node -or $node.Current.ControlType -eq $control::Document) { break }
+    if ($node.Current.ControlType -eq $control::ListItem) { $depth++ }
+    if ($node.Current.ClassName -cmatch '(?:^|\s)sidebar-foreground(?:\s|$)') { return $depth }
+  }
+  return 0
+}
+
+function Invoke-SidebarThread($Documents) {
+  # Only navigate within the verified profile window. A row may be scrolled out of
+  # view, so invoke the row itself, never click a coordinate or send a global URI.
+  if ($BrowserProcessId -le 0 -or -not $SidebarOnly -or -not $expect) { return 'ID-MISMATCH' }
+  if (@($Documents).Count -ne 1) { return 'NOT-ON-SCREEN' }
+  $source = @($Documents)[0]
+  if ($source.Current.IsOffscreen) { return 'MINIMIZED' }
+  $oldName = $source.Current.Name
+  $rows = @(Find-Controls $source $control::Button | Where-Object {
+    $_.Current.ClassName -cmatch '(?:^|\s)sidebar-item(?:\s|$)' -and
+    [string]::Equals($_.Current.Name, $expect, [StringComparison]::Ordinal)
+  })
+  if ($rows.Count -eq 2) {
+    $first = Get-SidebarSection $rows[0]
+    $second = Get-SidebarSection $rows[1]
+    if ($first -eq 1 -and $second -eq 2) { $rows = @($rows[0]) }
+    elseif ($first -eq 2 -and $second -eq 1) { $rows = @($rows[1]) }
+  }
+  if ($rows.Count -gt 1) { return 'AMBIGUOUS' }
+  if ($rows.Count -ne 1 -or -not $rows[0].Current.IsEnabled) { return 'NOT-ON-SCREEN' }
+  $invoke = $null
+  if (-not $rows[0].TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+    return 'SWITCH-UNAVAILABLE'
+  }
+  $reason = Test-NavigationDraft $Documents
+  if ($reason) { return $reason }
+  $reason = Test-Rollout
+  if ($reason) { return $reason }
+  if ($source.Current.IsOffscreen -or $source.Current.Name -cne $oldName -or
+      -not $rows[0].Current.IsEnabled -or
+      -not [string]::Equals($rows[0].Current.Name, $expect, [StringComparison]::Ordinal)) { return 'SESSION-CHANGED' }
+  if (-not [CacInput]::Idle(3000) -or [CacInput]::InputTick() -ne $initialTick) { return 'USER-ACTIVE' }
+  try { [void]$invoke.Invoke() } catch { return 'OPEN-FAILED' }
+  return 'OPENING-THREAD'
+}
+
 function Request-ThreadSwitch($Target, $Documents) {
   # Navigation is a separate operation. Never type or click in the same pass as a switch.
   $reason = Test-SwitchOptions
@@ -610,7 +693,9 @@ function Request-ThreadSwitch($Target, $Documents) {
     if (-not [string]::Equals($doc.Current.Name, $expect, [StringComparison]::Ordinal)) { return 'SESSION-CHANGED' }
     if ([CacInput]::InputTick() -ne $initialTick) { return 'USER-ACTIVE' }
     if ([CacInput]::SetForegroundWindow($handle)) { return 'OPENING-THREAD' }
+    if ($SidebarOnly) { return 'NO-FOREGROUND' }
   }
+  if ($SidebarOnly) { return Invoke-SidebarThread $Documents }
   $reason = Test-NavigationDraft $Documents
   if ($reason) { return $reason }
   if ([CacInput]::InputTick() -ne $initialTick) { return 'USER-ACTIVE' }
@@ -627,6 +712,7 @@ function Start-Compact {
   if (-not $expect -and -not $DryRun -and -not $ProbeSet -and -not $ListTitles) { return 'NO-NAME' }
   $filter = New-Object System.Windows.Automation.PropertyCondition($element::ClassNameProperty, 'Chrome_WidgetWin_1')
   $windows = @($element::RootElement.FindAll($scope::Children, $filter) | Where-Object {
+    ($BrowserProcessId -eq 0 -or $_.Current.ProcessId -eq $BrowserProcessId) -and
     $_.Current.Name -in @('ChatGPT', 'Codex') -and
       (Get-Process -Id $_.Current.ProcessId -ErrorAction SilentlyContinue).ProcessName -in @('ChatGPT', 'Codex')
   })
@@ -716,6 +802,7 @@ function Start-Compact {
       Start-Sleep -Milliseconds 200
     }
     if ($Action -eq 'Stop') { $code = Invoke-ComposerButton }
+    elseif ($Action -eq 'ResumeGoal') { $code = Invoke-GoalResume }
     elseif ($Action -eq 'Resume') { $code = Invoke-Resume }
     else { $code = Invoke-CommandMenu }
   } finally {

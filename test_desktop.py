@@ -73,6 +73,18 @@ class PanelTests(IsolatedMonitor):
         self.assertIn("10", rows[TID]["hint"])
         self.assertEqual(ui.rows_for({"x": st, "y": st}, self.names, self.cfg)[TID]["status"], "记录重复")
 
+    def test_panel_flags_goal_at_threshold_and_clears_after_compaction(self):
+        cfg = ac.parse_args(ui.options(ui.DEFAULTS))
+        st = self.read()
+        st.update(busy=True, turn_trigger="goal", turn_id="goal-1", turn_responses=1, resp=79)
+        self.assertFalse(ui.rows_for({"x": st}, self.names, cfg)[TID]["urgent"])
+        st["resp"] = 80
+        row = ui.rows_for({"x": st}, self.names, cfg)[TID]
+        self.assertTrue(row["urgent"])
+        self.assertEqual(row["status"], "准备中断")
+        ac.apply(st, {"type": "compacted", "payload": {}})
+        self.assertFalse(ui.rows_for({"x": st}, self.names, cfg)[TID]["urgent"])
+
     def test_same_title_shows_distinct_identifiers_even_when_clipped(self):
         self.other.write_bytes(header(OTHER))
         title = "同一个很长的标题" * 7
@@ -241,7 +253,8 @@ class WindowsTests(IsolatedMonitor):
     def setUp(self):
         super().setUp()
         for filename in ("auto_compact.py", "cdp_compact.py", "control_panel.py", "auto_compact.ico", "Start_Auto_Compact.bat",
-                         "codex_launcher.py", "Stop_Auto_Compact.bat", "install_shortcut.ps1"):
+                         "app_server.py", "compact_policy.py", "monitor_health.py", "native_config.py",
+                         "codex_profile.py", "codex_launcher.py", "Stop_Auto_Compact.bat", "install_shortcut.ps1"):
             shutil.copyfile(Path(ac.HERE) / filename, self.root / filename)
         (self.root / "uia_compact.ps1").write_text("throw 'No desktop access permitted'", encoding="ascii")
         self.options = {"cwd": self.root, "env": {**os.environ, "CODEX_HOME": str(self.root)},
@@ -384,7 +397,7 @@ finally:
 '''
         self.assertIn("PASS", self.run_cmd([sys.executable, "-X", "utf8", "-c", script]))
 
-    def test_hidden_settings_small_display_port_launch_and_save(self):
+    def test_hidden_settings_small_display_automatic_launch_and_save(self):
         script = r'''
 import os, time, tkinter as tk
 from tkinter import font, messagebox, ttk
@@ -411,26 +424,21 @@ try:
         viewport = next(w for w in widgets if isinstance(w, tk.Canvas))
         content = viewport.winfo_children()[0]
         assert content.winfo_reqheight() > viewport.winfo_reqheight()
-        port = [w for w in content.winfo_children() if isinstance(w, ttk.Entry)][2]
-        port.delete(0, 'end')
-        port.insert(0, '65536')
-        panel.launch_button.invoke()
-        launch.assert_not_called()
-        warning.assert_called_once()
-        port.delete(0, 'end')
-        port.insert(0, '19223')
+        assert len([w for w in content.winfo_children() if isinstance(w, ttk.Entry)]) == 2
+        assert ac.PROFILE.label in root.title()
+        assert '端口' not in ''.join(w['text'] for w in content.winfo_children() if isinstance(w, tk.Label))
         panel.launch_button.invoke()
         assert panel.launching
         deadline = time.monotonic() + 3
         while panel.launching and time.monotonic() < deadline:
             root.update()
             time.sleep(0.01)
-        assert not panel.launching and warning.call_count == 2
-        launch.assert_called_once_with(19223)
+        assert not panel.launching and warning.call_count == 1
+        launch.assert_called_once_with()
         assert 'disabled' not in panel.launch_button.state()
         actions = next(w for w in widgets if isinstance(w, tk.Frame))
         next(w for w in actions.winfo_children() if w['text']=='保存设置').invoke()
-        assert ui.load_settings()['cdp_port'] == 19223 and panel.dialog is None
+        assert 'cdp_port' not in ui.load_settings() and panel.dialog is None
         assert not ac.monitor_running() and not panel.error
         print('PASS')
 finally:
@@ -439,6 +447,7 @@ finally:
         self.assertIn('PASS', self.run_cmd([sys.executable, '-X', 'utf8', '-c', script]))
 
     def test_external_batch_monitor_reflects_actual_settings(self):
+        self.state = self.root / (ac.profile_for(self.root).prefix + "state.json")
         config = [sys.executable, "-X", "utf8", "auto_compact.py", "--trigger", "none", "--threshold", "31",
                   "--model-prefix", "lo", "--thread", TID]
         with subprocess.Popen(config, cwd=self.root, env=self.options["env"], stdout=subprocess.DEVNULL,

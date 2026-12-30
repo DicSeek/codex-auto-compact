@@ -25,6 +25,13 @@ BEGIN_COMPACT = event("task_started", "compaction")
 END_COMPACT = event("task_complete", "compaction")
 
 
+def goal_events(status):
+    text = f'<codex_internal_context source="user_goal">\nUser set goal status: "{status}".\n</codex_internal_context>'
+    notice = msg("user", text)
+    notice["payload"]["internal_chat_message_metadata_passthrough"] = {"content_item_kinds": ["user.goal"]}
+    return notice, event("thread_goal_updated", threadId=TID, goal={"status": status, "threadId": TID})
+
+
 class ResumeTests(IsolatedMonitor):
     def setUp(self):
         super().setUp()
@@ -151,10 +158,90 @@ class ResumeTests(IsolatedMonitor):
         self.assertEqual(self.states[str(self.other)]["attempts"], 0)
         self.assertLessEqual(st["next_try_at"], time.time() + 1)
 
-    def test_active_limit_and_resumed_tasks_do_not_wait_for_more_responses(self):
+    def test_goal_pause_before_abort_uses_native_resume_once(self):
+        self.answers["ResumeGoal"] = "RESUME-REQUESTED"
+        self.scan(complete(), event("task_started", "t", turn_attribution={"turn_trigger": "goal"}), USAGE)
+        notice, updated = goal_events("paused")
+        self.assertEqual(self.scan(notice)["goal_pause"], "notice")
+        self.restart()
+        self.assertEqual(self.scan(updated, ABORT)["resume_stage"], "confirming")
+        self.scan(BEGIN_COMPACT, compacted())
+        self.restart()
+        self.assertEqual(self.scan(END_COMPACT)["resume_stage"], "sent")
+        self.restart()
+        self.scan()
+        st = self.scan(*goal_events("active"), event("task_started", "next", turn_attribution={"turn_trigger": "goal"}))
+        self.assertEqual(st["verification"], "delivered")
+        self.assertFalse(st["resume_confirmed"])
+        self.assertTrue(self.scan(USAGE)["resume_confirmed"])
+        self.assertFalse(st["resume_stage"] or st["goal_pause"])
+        self.assertEqual(self.actions, ["Stop", "Compact", "ResumeGoal"])
+
+    def test_manual_goal_change_cancels_resume(self):
+        self.scan(USAGE)
+        self.scan(*goal_events("paused"), ABORT)
+        self.scan(*goal_events("active"), compacted())
+        self.assertEqual(self.actions, ["Stop", "Compact"])
+
+    def test_user_text_matching_goal_notice_cancels_resume(self):
+        self.scan(USAGE)
+        notice, updated = goal_events("paused")
+        del notice["payload"]["internal_chat_message_metadata_passthrough"]
+        self.scan(notice, updated, ABORT, compacted())
+        self.assertEqual(self.actions, ["Stop"])
+
+    def test_goal_crosses_threshold_from_previous_turn_and_resumes_once(self):
+        self.scan(complete(), event("task_started", "goal-1", turn_attribution={"turn_trigger": "goal"}),
+                  msg("user", "继续目标"))
+        self.assertEqual(self.actions, [])
+        self.restart()
+        st = self.scan(*([USAGE] * 4))
+        self.assertEqual(ac.turn_count(st), 83)
+        self.assertEqual(self.actions, ["Stop"])
+        self.assertEqual(st["resume_turn"], "goal-1")
+        self.scan(event("turn_aborted", "goal-1", reason="interrupted"))
+        self.scan(BEGIN_COMPACT, USAGE)
+        self.assertEqual(self.actions, ["Stop", "Compact"])
+        self.restart()
+        self.scan(compacted(), END_COMPACT)
+        self.scan(event("task_started", "goal-2", turn_attribution={"turn_trigger": "goal"}),
+                  msg("user", ac.RESUME_TEXT))
+        self.assertEqual(self.actions, ["Stop", "Compact", "Resume"])
+
+    def test_goal_taking_over_during_confirmation_cancels_old_resume(self):
+        self.scan(USAGE)
+        self.scan(ABORT)
+        self.scan(event("task_started", "replacement", turn_attribution={"turn_trigger": "goal"}))
+        self.scan(compacted(), event("task_complete", "replacement"))
+        self.assertEqual(self.actions, ["Stop", "Compact"])
+
+    def test_app_created_main_thread_can_cross_threshold_without_new_message(self):
+        self.scan(complete(), event("task_started", "created", turn_attribution={"turn_trigger": "app_tool_create_thread"}),
+                  USAGE)
+        self.assertEqual(self.actions, ["Stop"])
+
+    def test_app_message_can_cross_threshold_but_subagents_are_counted_only(self):
+        self.scan(complete(), event("task_started", "tool", turn_attribution={"turn_trigger": "app_tool_send_message"}),
+                  USAGE)
+        self.assertEqual(self.actions, ["Stop"])
+        self.other.write_bytes(header(OTHER, parent_thread_id=TID) + encode(
+            event("task_started", "sub", turn_attribution={"turn_trigger": "app_tool_send_message"}), *([USAGE] * 80)))
+        self.scan(ABORT, compacted())
+        self.scan()
+        self.assertEqual(self.actions, ["Stop"])
+
+    def test_unknown_trigger_is_not_interrupted_at_hard_cap(self):
+        st = self.scan(complete(), event("task_started", "unknown", turn_attribution={"turn_trigger": "compact"}),
+                       *([USAGE] * 16))
+        self.assertEqual(ac.turn_count(st), 95)
+        self.assertEqual(self.actions, [])
+
+    def test_active_limit_never_interrupts_before_first_response(self):
         st = self.scan(complete(), event("task_started", "next", turn_attribution={"turn_trigger":"resume_interrupted_task"}),
                        rec("event_msg", type="error", message=ac.LIMIT_MARK))
         self.assertTrue(st["limit_hit"])
+        self.assertEqual(self.actions, [])
+        self.scan(USAGE)
         self.assertEqual(self.actions, ["Stop"])
 
     def test_ordinary_task_start_resets_old_window_backoff(self):
@@ -164,6 +251,11 @@ class ResumeTests(IsolatedMonitor):
         self.assertGreater(st["next_try_at"], time.time())
         self.assertIn("草稿", ac.session_status(st, self.cfg, self.names)[0])
         self.scan(event("task_started", "next", turn_attribution={"turn_trigger":"composer"}))
+        self.assertEqual(self.actions, ["Compact"])
+        self.assertEqual(st["next_try_at"], 0)
+        self.scan(USAGE)
+        self.assertEqual(self.actions, ["Compact"])
+        self.scan(USAGE)
         self.assertEqual(self.actions, ["Compact", "Stop"])
 
     def test_no_switch_in_disabled_counting_and_preview_modes(self):
@@ -461,6 +553,47 @@ class ResumeTests(IsolatedMonitor):
         self.assertEqual(self.scan()["resume_stage"], "manual")
         self.scan(compacted(), END_COMPACT)
         self.assertEqual(self.actions, ["Stop", "Compact"])
+
+    def test_cancelled_idle_compaction_survives_upgrade_and_retries_without_resume(self):
+        self.cfg.idle_seconds = 0
+        self.cfg.resume_after_compact = False
+        self.assertTrue(ac.acquire_lock())
+        self.addCleanup(ac.release_lock)
+        self.scan(USAGE, complete())
+        st = self.scan(BEGIN_COMPACT, event("turn_aborted", "compaction", reason="interrupted"))
+        self.assertEqual(ac.session_status(st, self.cfg, self.names)[0], "压缩已中断")
+        self.assertEqual(ac.turn_count(st), 80)
+        # 旧版把被取消的请求缓存为 fired，且已经用过一次切换机会。
+        st.pop("aborted_compact")
+        st.update(phase="fired", resume_stage="", last_failure="", cdp_switched=True, blocked_note="CDP-SWITCH-WAIT")
+        self.assertTrue(ac.save_states(self.states))
+        self.restart()
+        st = self.scan()
+        self.assertEqual(st["aborted_compact"], "compaction")
+        self.assertEqual(self.actions, ["Compact"])
+        self.assertIsNone(ac.menu_retry_key(st, self.cfg, self.names))
+        st["cdp_switched"] = False
+        row = panel.rows_for(self.states, self.names, self.cfg)[TID]
+        self.assertEqual(row["retry_label"], "重试压缩")
+        self.assertTrue(row["retry_key"])
+        queue = Queue()
+        queue.put(row["retry_key"])
+        _, failed = ac.scan_once(self.states, self.cfg, self.names, persist=True, retry_requests=queue)
+        self.assertFalse(failed)
+        self.assertEqual(ac.turn_count(self.scan(BEGIN_COMPACT, compacted(), END_COMPACT)), 0)
+        self.assertEqual(self.actions, ["Compact", "Compact"])
+
+    def test_cancelled_goal_compaction_manual_retry_requires_same_abort_and_goal(self):
+        self.answers["ResumeGoal"] = "RESUME-REQUESTED"
+        self.scan(USAGE)
+        self.scan(*goal_events("paused"), ABORT)
+        st = self.scan(BEGIN_COMPACT, event("turn_aborted", "compaction", reason="interrupted"))
+        row = panel.rows_for(self.states, self.names, self.cfg)[TID]
+        self.assertEqual(row["retry_label"], "重试压缩并恢复目标")
+        self.assertTrue(ac.approve_menu_retry(st, self.cfg, row["retry_key"], self.names))
+        self.scan()
+        self.scan(BEGIN_COMPACT, compacted(), END_COMPACT)
+        self.assertEqual(self.actions, ["Stop", "Compact", "Compact", "ResumeGoal"])
 
     def test_compaction_error_never_sends_continue(self):
         self.scan(USAGE)

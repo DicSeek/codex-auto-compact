@@ -10,7 +10,8 @@ FILES = (
     "LICENSE", "README_双击启动.txt", "README.en.md",
     "Install_Desktop_Shortcut.bat", "Start_Auto_Compact.bat", "Start_Codex_CDP.bat",
     "Stop_Auto_Compact.bat", "auto_compact.ico", "auto_compact.py", "cdp_compact.py",
-    "codex_launcher.py", "control_panel.py", "install_shortcut.ps1", "uia_compact.ps1",
+    "app_server.py", "compact_policy.py", "monitor_health.py", "native_config.py",
+    "codex_launcher.py", "codex_profile.py", "control_panel.py", "install_shortcut.ps1", "uia_compact.ps1",
 )
 NAME = "Codex-Auto-Compact-Windows.zip"
 
@@ -29,9 +30,8 @@ def payload(name):
     return data
 
 
-def main():
-    output = ROOT / "dist"
-    output.mkdir(exist_ok=True)
+def main(output=ROOT / "dist"):
+    output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as work:
         archive = Path(work) / NAME
         with zipfile.ZipFile(archive, "w") as bundle:

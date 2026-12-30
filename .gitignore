@@ -1,6 +1,10 @@
 # Local monitor data can contain conversation IDs, file paths and excerpts.
 state.json*
 panel_settings.json*
+account-state.json*
+account-panel_settings.json*
+profile-*-state.json*
+profile-*-panel_settings.json*
 *.sqlite*
 *.jsonl*
 *.log*

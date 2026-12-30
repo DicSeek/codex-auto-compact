@@ -17,11 +17,14 @@ PAGE = r"""<!doctype html><meta charset="utf-8">
   <div data-above-composer-conversation-id="@OTHER@"></div>
   <div contenteditable="true" class="ProseMirror">inactive</div>
 </div></div>
+<section data-app-action-timeline-scroll>
+<button id="history">恢复目标</button>
 <div data-codex-composer-root data-composer-placement="thread" id="current">
   <div data-above-composer-portal="true" data-above-composer-conversation-id="@TID@"></div>
   <div contenteditable="true" class="ProseMirror"><p><br class="ProseMirror-trailingBreak"></p></div>
   <button class="size-token-button-composer" aria-label="发送" aria-disabled="true">Send</button>
 </div>
+</section>
 <script>
 (function(location) {
   const A='@TID@', B='@OTHER@', path='/local/'+A, dest='/local/'+B;
@@ -50,6 +53,16 @@ PAGE = r"""<!doctype html><meta charset="utf-8">
   try {
     assert(!mark.getClientRects().length && locate()===path, 'empty idle portal');
     assert(check('inspectSwitch')==='SWITCH-READY' && !clicks.length, 'idle sidebar');
+    let resumed=0;
+    const goal=document.createElement('button');goal.textContent='恢复目标';goal.onclick=()=>resumed++;
+    document.getElementById('history').onclick=()=>resumed+=10;
+    assert(check('resumegoal')==='NO-GOAL-BUTTON','missing goal');
+    current.append(goal);editor.textContent='draft';
+    assert(check('resumegoal')==='COMPOSER-BUSY' && !resumed,'goal draft');
+    editor.innerHTML='<p><br class="ProseMirror-trailingBreak"></p>';
+    const otherGoal=goal.cloneNode(true);current.append(otherGoal);
+    assert(check('resumegoal')==='AMBIGUOUS' && !resumed,'duplicate goal');otherGoal.remove();
+    assert(check('resumegoal')==='RESUME-REQUESTED' && resumed===1,'goal resume');goal.remove();
     control.setAttribute('aria-label','继续');control.removeAttribute('aria-disabled');
     assert(check('inspectSwitch')==='SWITCH-READY', 'interrupted task');
     mark.textContent='running';

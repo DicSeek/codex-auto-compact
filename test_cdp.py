@@ -9,6 +9,7 @@ import os
 import socket
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -20,14 +21,15 @@ from unittest.mock import Mock, patch
 import auto_compact as ac
 import cdp_compact as cdp
 import codex_launcher as launcher
+import codex_profile as profiles
 import control_panel as panel
 from test_regressions import OTHER, TID, USAGE, encode
 from test_reliability import IsolatedMonitor, header
-from test_resume import ABORT, BEGIN_COMPACT, END_COMPACT, event
+from test_resume import ABORT, BEGIN_COMPACT, END_COMPACT, event, goal_events
 from test_state import compacted, complete, msg, rec, started
 
 ROUTE = "/local/" + TID
-PORT_OPEN = cdp.port_open
+BROWSER_PATH = "/devtools/browser/" + TID
 ERROR_TEXT = "当前无法访问工作区及部署环境，无法继续。"
 
 
@@ -66,31 +68,25 @@ class Handler(BaseHTTPRequestHandler):
         if self.request_version != "HTTP/1.1" or self.headers.get("Host") != f"127.0.0.1:{s.server_port}":
             raise AssertionError("Chromium requires a local HTTP/1.1 request")
         try:
-            if self.path in ("/json/version", "/json/list"):
-                payload = (
-                    {"Browser": "Chrome/159.0", "Protocol-Version": "1.3"}
-                    if self.path.endswith("version")
-                    else s.targets
-                )
-                data = json.dumps(payload).encode()
+            s.requests.append(self.path)
+            if self.path != BROWSER_PATH or self.headers.get("Upgrade") != "websocket":
+                raise AssertionError(self.path)
+            if s.http_status != 101:
                 self.send_response(s.http_status)
                 self.send_header("Connection", "close")
-                self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                self.wfile.write(data)
                 return
-            if not self.path.startswith("/devtools/page/") or self.headers.get("Upgrade") != "websocket":
-                raise AssertionError(self.path)
             key = self.headers["Sec-WebSocket-Key"]
             assert len(base64.b64decode(key)) == 16 and self.headers["Sec-WebSocket-Version"] == "13"
             guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
             accept = base64.b64encode(hashlib.sha1((key + guid).encode()).digest()).decode()
-            self.send_response(101)
+            self.send_response(s.http_status)
             self.send_header("Upgrade", "websocket")
             self.send_header("Connection", "keep-alive, Upgrade")
             self.send_header("Sec-WebSocket-Accept", "bad" if s.bad_upgrade else accept)
             self.end_headers()
             self.close_connection = True
+            sessions = {}
             while True:
                 opcode, body = client_frame(self.rfile)
                 if opcode == 8:
@@ -103,7 +99,21 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 assert opcode == 1
                 request = json.loads(body)
-                result = s.dispatch(self.path.rsplit("/", 1)[1], request["method"], request["params"])
+                method, params = request["method"], request["params"]
+                session = request.get("sessionId")
+                if method == "Target.getTargets":
+                    assert session is None
+                    result = {"targetInfos": s.targets}
+                elif method == "Target.attachToTarget":
+                    assert session is None and params.get("flatten") is True
+                    target = params["targetId"]
+                    assert target in s.routes
+                    key = "session-" + str(len(sessions) + 1)
+                    sessions[key] = target
+                    result = {"sessionId": key}
+                else:
+                    assert session in sessions, "Page command needs a flat session on this browser socket"
+                    result = s.dispatch(sessions[session], method, params)
                 if result == "hang":
                     s.done.wait(1)
                     return
@@ -115,6 +125,11 @@ class Handler(BaseHTTPRequestHandler):
                 reply = {"id": request["id"], "result": result}
                 if s.error:
                     reply = {"id": request["id"], "error": {"code": -1, "message": "simulated"}}
+                if session is not None:
+                    reply["sessionId"] = session
+                    if s.cross_session:
+                        wrong = dict(reply, sessionId="unrelated", result={"result": {"value": "wrong"}})
+                        self.wfile.write(server_frame(json.dumps(wrong).encode()))
                 data = json.dumps(reply, ensure_ascii=False).encode()
                 if s.fragment:
                     split = max(1, data.find("压".encode()) + 1) if b"\xe5\x8e\x8b" in data else len(data) // 2
@@ -140,7 +155,10 @@ class LocalPage(ThreadingHTTPServer):
         self.targets = [self.target("MAIN")]
         self.entry = None
         self.pongs_received = threading.Event()
-        self.http_status = 200
+        self.http_status = 101
+        self.requests = []
+        self.cross_session = False
+        self.endpoint = cdp.Endpoint(self.server_port, BROWSER_PATH)
         self.bad_upgrade = self.error = self.fragment = self.running = self.attached = False
         self.spa = "works"
         self.draft = self.effect = ""
@@ -156,7 +174,7 @@ class LocalPage(ThreadingHTTPServer):
             "type": "page",
             "url": "app://-/index.html",
             "title": "irrelevant",
-            "webSocketDebuggerUrl": f"ws://127.0.0.1:{self.server_port}/devtools/page/{name}",
+            "targetId": name,
         }
 
     def finish(self):
@@ -223,8 +241,11 @@ class LocalPage(ThreadingHTTPServer):
             if op == "settle":
                 return self.effect or "SELECTED"
             return "OK"
-        if op in ("stop", "focus", "verifyInput") and (self.draft or self.attached):
+        if op in ("stop", "focus", "verifyInput", "resumegoal") and (self.draft or self.attached):
             return "COMPOSER-BUSY"
+        if op == "resumegoal":
+            self.clicks.append("ResumeGoal")
+            return "RESUME-REQUESTED"
         if op == "stop":
             if not self.running:
                 return "TURN-NOT-RUNNING"
@@ -258,7 +279,7 @@ class ProtocolTests(unittest.TestCase):
         self.s = LocalPage()
         self.addCleanup(self.s.finish)
         self.port = self.s.server_port
-        self.url = self.s.targets[0]["webSocketDebuggerUrl"]
+        self.endpoint = self.s.endpoint
 
     def test_poll_scheduler_delay_keeps_last_definitive_observation(self):
         for status in ("WAIT-MENU", "ROW-STILL-OPEN", "ROW-NO-EFFECT"):
@@ -281,35 +302,36 @@ class ProtocolTests(unittest.TestCase):
         ):
             self.s.targets.append({"type": "page", "url": url})
         self.s.targets.append({"type": "worker", "url": "app://-/"})
-        self.assertTrue(cdp.port_open(self.port))
-        self.assertEqual(cdp.cdp_status(self.port), {"ok": True, "browser": "Chrome/159.0", "pages": 1})
-        self.assertEqual(cdp.pages(self.port), [self.url])
+        self.assertEqual(cdp.cdp_status(self.endpoint), {"ok": True, "pages": 1})
+        with cdp.CDP(self.endpoint) as browser:
+            self.assertEqual(cdp.pages(browser), ["MAIN"])
+        self.assertEqual(self.s.requests, [BROWSER_PATH, BROWSER_PATH])
         self.s.http_status = 302
-        self.assertFalse(cdp.cdp_status(self.port)["ok"])
+        self.assertFalse(cdp.cdp_status(self.endpoint)["ok"])
         with self.assertRaises(cdp.CDPError):
-            cdp.pages(self.port)
+            cdp.CDP(self.endpoint)
 
     def test_reject_foreign_or_unsafe_ws_before_connection(self):
         with patch.object(cdp.socket, "create_connection") as connect:
             for value in [
                 None,
                 "",
-                self.url.replace("127.0.0.1", "localhost"),
-                self.url.replace("127.0.0.1", "10.1.1.1"),
-                self.url.replace(str(self.port), str(self.port - 1)),
-                self.url.replace("/page/", "/browser/"),
-                self.url + "?x=y",
-                self.url + "\r\nBad: 1",
-                self.url + "/../MAIN",
-                self.url + "#",
+                "ws://localhost:2222" + BROWSER_PATH,
+                "ws://10.1.1.1:1234" + BROWSER_PATH,
+                BROWSER_PATH.replace("/browser/", "/page/"),
+                BROWSER_PATH + "?x=y",
+                BROWSER_PATH + "\r\nBad: 1",
+                BROWSER_PATH + "/../MAIN",
+                BROWSER_PATH + "#",
             ]:
                 with self.subTest(value=value), self.assertRaises(cdp.CDPError):
-                    cdp.CDP(value, self.port)
+                    cdp.CDP(cdp.Endpoint(self.port, value))
             connect.assert_not_called()
 
     def test_real_masked_frames_fragmented_utf8_interleaved_ping_and_length_encodings(self):
-        self.s.fragment = True
-        with cdp.CDP(self.url, self.port) as page:
+        with cdp.CDP(self.endpoint) as browser:
+            page = browser.attach("MAIN")
+            self.s.fragment = self.s.cross_session = True
             for value in ("压缩", "x" * 800, "z" * 135000):
                 self.assertEqual(page.evaluate(value), value)
         self.assertTrue(self.s.pongs_received.wait(2), self.s.pongs)
@@ -318,9 +340,10 @@ class ProtocolTests(unittest.TestCase):
     def test_invalid_upgrade_cdp_error_and_exception(self):
         self.s.bad_upgrade = True
         with self.assertRaises(cdp.CDPError):
-            cdp.CDP(self.url, self.port)
+            cdp.CDP(self.endpoint)
         self.s.bad_upgrade = False
-        with cdp.CDP(self.url, self.port) as page:
+        with cdp.CDP(self.endpoint) as browser:
+            page = browser.attach("MAIN")
             self.s.error = True
             with self.assertRaises(cdp.CDPError):
                 page.evaluate("42")
@@ -340,7 +363,8 @@ class ProtocolTests(unittest.TestCase):
             "hang",
         ]:
             self.s.inject = data
-            with self.subTest(data=data), cdp.CDP(self.url, self.port) as page:
+            with self.subTest(data=data), cdp.CDP(self.endpoint) as browser:
+                page = browser.attach("MAIN")
                 start = time.monotonic()
                 with self.assertRaises(OSError):
                     page.evaluate("42", timeout=0.1)
@@ -352,8 +376,32 @@ class ProtocolTests(unittest.TestCase):
             held.bind((cdp.HOST, 0))
             for value in (held.getsockname()[1], 0, 65536, -2, True, "19222"):
                 with self.subTest(port=value), patch.object(cdp, "CONNECT_TIMEOUT", 0.04):
-                    self.assertFalse(cdp.port_open(value))
-                    self.assertEqual(cdp.cdp_status(value), {"ok": False, "browser": "", "pages": 0})
+                    endpoint = cdp.Endpoint(value, BROWSER_PATH)
+                    self.assertEqual(cdp.cdp_status(endpoint), {"ok": False, "pages": 0})
+
+    def test_discovery_file_strictly_accepts_only_local_browser_paths(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / cdp.DISCOVERY_FILE
+            self.assertIsNone(cdp.discover(root))
+            self.assertFalse(cdp.discovery_present(root))
+            good = f"{self.port}\n{BROWSER_PATH}"
+            for value in (good, good + "\n", good.replace("\n", "\r\n") + "\r\n"):
+                path.write_bytes(value.encode())
+                self.assertEqual(cdp.discover(root), self.endpoint)
+            for value in ("", "5000", "5000\n", "70000\n" + BROWSER_PATH, "0\n" + BROWSER_PATH,
+                          "5a\n" + BROWSER_PATH, good + "\nother", good + "\r\nBad: 1", good + "?q", good + "#",
+                          good + "a" * 1000, good + "\u4e2d", good.replace("browser", "page")):
+                path.write_bytes(value.encode())
+                self.assertTrue(cdp.discovery_present(root))
+                self.assertIsNone(cdp.discover(root), value)
+
+    def test_detached_session_cannot_complete_a_page_request(self):
+        with cdp.CDP(self.endpoint) as browser:
+            page = browser.attach("MAIN")
+            self.s.inject = server_frame(json.dumps({"method": "Target.detachedFromTarget",
+                                                      "params": {"sessionId": page.session}}).encode())
+            with self.assertRaisesRegex(cdp.CDPError, "detached"):
+                page.evaluate("42")
 
 
 class ActionTests(IsolatedMonitor):
@@ -362,15 +410,21 @@ class ActionTests(IsolatedMonitor):
         self.s = LocalPage()
         self.addCleanup(self.s.finish)
         self.port = self.s.server_port
-        self.cfg = ac.parse_args(["--cdp-port", str(self.port), "--resume-after-compact", "--switch-threads"])
+        self.cfg = ac.parse_args(["--resume-after-compact", "--switch-threads"])
+        self.handshake = ac.PROFILE.web_dir / cdp.DISCOVERY_FILE
+        self.handshake.parent.mkdir(parents=True)
+        self.write_handshake()
         self.st = self.read()
         self.states = {self.st["path"]: self.st}
         short = patch.multiple(cdp, MENU_TIMEOUT=0.16, EFFECT_TIMEOUT=0.16)
         short.start()
         self.addCleanup(short.stop)
 
+    def write_handshake(self, path=BROWSER_PATH):
+        self.handshake.write_text(f"{self.port}\n{path}", encoding="ascii")
+
     def execute(self, action="Compact", **kwargs):
-        return cdp.execute(self.st, action, port=self.port, stop_file=ac.STOP_FILE, **kwargs)
+        return cdp.execute(self.st, action, endpoint=self.s.endpoint, stop_file=ac.STOP_FILE, **kwargs)
 
     def test_all_actions_and_focus_emulation(self):
         self.s.fragment = True
@@ -472,7 +526,7 @@ class ActionTests(IsolatedMonitor):
         self.add(started(), msg("user", "run"), *([USAGE] * 81))
         ac.scan_once(self.states, self.cfg, {}, persist=True)
         self.assertEqual(self.st["blocked_note"], "OPENING-THREAD")
-        self.assertEqual(self.st["cdp_switch_port"], self.port)
+        self.assertTrue(self.st["cdp_switched"])
         self.add(complete())
         self.assertTrue(ac.save_states(self.states))
         states = ac.load_states()
@@ -491,23 +545,23 @@ class ActionTests(IsolatedMonitor):
         self.assertEqual(self.s.clicks, ["Compact"])
         self.assertEqual(self.s.ops.count("switch"), 1)
         ac.apply(st, compacted())
-        self.assertEqual(st["cdp_switch_port"], 0)
+        self.assertFalse(st["cdp_switched"])
 
     def test_switch_unknown_result_survives_port_failure_and_blocks_uia(self):
         self.s.routes["MAIN"] = "/local/" + OTHER
         self.s.spa = "disconnect"
         self.cfg.idle_seconds = 0
         self.add(*([USAGE] * 82))
-        with patch.object(cdp, "port_open", PORT_OPEN):
-            ac.scan_once(self.states, self.cfg, {}, persist=True)
+        ac.scan_once(self.states, self.cfg, {}, persist=True)
         self.assertEqual(self.st["blocked_note"], "CDP-SWITCH-WAIT")
         self.st["next_try_at"] = 0
-        with patch.object(cdp, "port_open", return_value=False), patch.object(ac, "ui_action", side_effect=AssertionError):
+        self.handshake.unlink()
+        with patch.object(ac, "ui_action", side_effect=AssertionError):
             ac.scan_once(self.states, self.cfg, self.names, persist=True)
         self.assertEqual(self.st["blocked_note"], "CDP-UNAVAILABLE")
         self.st["next_try_at"] = 0
-        with patch.object(cdp, "port_open", PORT_OPEN):
-            ac.scan_once(self.states, self.cfg, {}, persist=True)
+        self.write_handshake()
+        ac.scan_once(self.states, self.cfg, {}, persist=True)
         self.assertEqual(self.s.ops.count("switch"), 1)
         self.assertFalse(self.s.clicks)
 
@@ -640,13 +694,11 @@ class ActionTests(IsolatedMonitor):
     def test_auto_unnamed_duplicate_and_unavailable_db_skip_uia(self):
         self.s.running = True
         self.add(started(), msg("user", "run"), *([USAGE] * 79))
-        with (
-            patch.object(cdp, "port_open", PORT_OPEN),
-            patch.object(ac, "display_names", side_effect=AssertionError("no DB")),
-        ):
+        with patch.object(ac, "display_names", side_effect=AssertionError("no DB")):
             ac.scan_once(self.states, self.cfg, persist=True)
             self.assertEqual(self.st["resume_stage"], "stopping")
-            self.assertIn(str(self.port), self.st["resume_title"])
+            self.assertIn(self.s.endpoint.fingerprint, self.st["resume_title"])
+            self.assertNotIn(BROWSER_PATH, self.state.read_text(encoding="utf8"))
             self.add(ABORT)
             ac.scan_once(self.states, self.cfg, {TID: ("duplicate", 2)}, persist=True)
             self.assertEqual(self.st["resume_stage"], "confirming")
@@ -655,14 +707,18 @@ class ActionTests(IsolatedMonitor):
             self.assertEqual(self.st["resume_stage"], "sent")
             self.add(started(), msg("user", ac.RESUME_TEXT))
             ac.scan_once(self.states, self.cfg, persist=True)
+            self.assertFalse(self.st["resume_confirmed"])
+            self.assertEqual(self.st["verification"], "delivered")
+            self.add(USAGE)
+            ac.scan_once(self.states, self.cfg, persist=True)
             self.assertTrue(self.st["resume_confirmed"])
             self.assertEqual(self.s.clicks, ["Stop", "Compact", "Resume"])
             self.assertIn("已就绪", ac.channel_status(self.cfg)[1])
 
     def test_auto_cdp_plain_compact_no_switch_or_visible_title_prefilter(self):
-        self.cfg = ac.parse_args(["--cdp-port", str(self.port), "--idle-seconds", "0", "--threshold", "1"])
+        self.cfg = ac.parse_args(["--idle-seconds", "0", "--threshold", "1"])
         self.other.write_bytes(header(OTHER) + encode(USAGE))
-        with patch.object(cdp, "port_open", PORT_OPEN), patch.object(ac, "display_names", side_effect=AssertionError):
+        with patch.object(ac, "display_names", side_effect=AssertionError):
             ac.scan_once(self.states, self.cfg, persist=True)
             self.assertEqual(self.st["phase"], "fired")
             self.assertEqual(self.s.clicks, ["Compact"])
@@ -673,23 +729,18 @@ class ActionTests(IsolatedMonitor):
     def test_auto_unusable_open_port_does_not_operate_a_different_window(self):
         self.add(started(), msg("user", "run"), *([USAGE] * 79))
         self.s.http_status = 503
-        with patch.object(cdp, "port_open", PORT_OPEN):
+        with patch.object(ac, "ui_action", side_effect=AssertionError):
             ac.scan_once(self.states, self.cfg, self.names, persist=True)
             self.assertEqual(self.st["blocked_note"], "CDP-UNAVAILABLE")
             self.assertFalse(self.st["stop_used"])
             self.assertIn("未就绪", ac.channel_status(self.cfg)[1])
 
-    def test_auto_closed_port_falls_back_and_forced_cdp_does_not(self):
+    def test_auto_missing_file_falls_back_and_forced_cdp_does_not(self):
         self.add(started(), msg("user", "run"), *([USAGE] * 79))
         self.ui.side_effect = None
         self.ui.return_value = ("STOP-REQUESTED-UI", self.names[TID][0])
-        with (
-            socket.socket() as held,
-            patch.object(cdp, "port_open", PORT_OPEN),
-            patch.object(cdp, "CONNECT_TIMEOUT", 0.04),
-        ):
-            held.bind((cdp.HOST, 0))
-            self.cfg.cdp_port = held.getsockname()[1]
+        self.handshake.unlink()
+        with patch.object(cdp.socket, "create_connection", side_effect=AssertionError):
             self.cfg.trigger = "cdp"
             ac.scan_once(self.states, self.cfg, {}, persist=True)
             self.ui.assert_not_called()
@@ -703,24 +754,54 @@ class ActionTests(IsolatedMonitor):
             self.assertIn("兼容模式", ac.channel_status(self.cfg)[1])
             self.assertTrue(self.st["stop_used"])
 
-    def test_cdp_cycle_is_bound_to_original_port_when_connection_disappears(self):
+    def test_goal_pause_and_resume_across_cdp_switch_and_restart(self):
+        self.s.running = True
+        self.s.routes["MAIN"] = "/local/" + OTHER
+
+        def scan(*events):
+            self.add(*events)
+            active, failed = ac.scan_once(self.states, self.cfg, {}, persist=True)
+            self.assertFalse(failed)
+            self.assertTrue(ac.save_states(active))
+            self.states = ac.load_states()
+            return self.states[str(self.path)]
+
+        st = scan(event("task_started", turn_attribution={"turn_trigger": "goal"}), *([USAGE] * 79))
+        self.assertEqual(st["blocked_note"], "OPENING-THREAD")
+        st["next_try_at"] = 0
+        self.assertEqual(scan()["resume_stage"], "stopping")
+        self.assertEqual(scan(*goal_events("paused"), ABORT)["resume_stage"], "confirming")
+        self.assertEqual(scan(BEGIN_COMPACT, compacted())["resume_stage"], "resuming")
+        self.s.draft = "草稿"
+        st = scan(END_COMPACT)
+        self.assertEqual(st["blocked_note"], "COMPOSER-BUSY")
+        st["next_try_at"] = 0
+        self.s.draft = ""
+        self.assertEqual(scan()["resume_stage"], "sent")
+        self.assertFalse(scan(*goal_events("active"))["resume_confirmed"])
+        self.assertTrue(scan(event("task_started", "goal-next"), USAGE)["resume_confirmed"])
+        self.assertEqual(self.s.clicks, ["Stop", "Compact", "ResumeGoal"])
+        self.assertEqual([p["text"] for _, m, p in self.s.calls if m == "Input.insertText"], ["/compact"])
+
+    def test_cdp_cycle_is_bound_to_browser_even_on_same_port_after_restart(self):
         self.s.running = True
         self.add(started(), msg("user", "run"), *([USAGE] * 79))
-        with patch.object(cdp, "port_open", PORT_OPEN):
-            ac.scan_once(self.states, self.cfg, persist=True)
+        ac.scan_once(self.states, self.cfg, persist=True)
+        self.handshake.unlink()
         self.add(ABORT)
         ac.scan_once(self.states, self.cfg, self.names, persist=True)
         self.assertEqual(self.st["blocked_note"], "CDP-UNAVAILABLE")
         self.assertEqual(self.st["resume_stage"], "compacting")
-        self.cfg.cdp_port -= 1
+        self.write_handshake("/devtools/browser/" + OTHER)
         self.cfg.trigger = "cdp"
         self.st["next_try_at"] = 0
-        with patch.object(cdp, "execute", side_effect=AssertionError("wrong port")):
+        waiting = self.st.copy()
+        with patch.object(cdp, "execute", side_effect=AssertionError("wrong browser")):
             ac.scan_once(self.states, self.cfg, self.names, persist=True)
-        self.assertEqual(self.st["blocked_note"], "CDP-UNAVAILABLE")
+        self.assertEqual((self.st["resume_stage"], self.st["last_failure"]), ("manual", "CDP-INSTANCE-CHANGED"))
         self.assertEqual(self.s.clicks, ["Stop"])
-        self.cfg.cdp_port = self.port
-        self.st["next_try_at"] = 0
+        self.write_handshake()
+        self.st.update(waiting)
         ac.scan_once(self.states, self.cfg, self.names, persist=True)
         self.assertEqual(self.s.clicks, ["Stop", "Compact"])
 
@@ -754,12 +835,12 @@ class ActionTests(IsolatedMonitor):
         # The user changed pages while waiting for compaction to finish.
         self.s.routes["MAIN"] = "/local/" + OTHER
         st = scan(BEGIN_COMPACT, compacted(), END_COMPACT)
-        self.assertEqual(st["cdp_switch_port"], self.port)
+        self.assertTrue(st["cdp_switched"])
         st["next_try_at"] = 0
         self.assertEqual(scan()["resume_stage"], "sent")
         st = scan(started(), msg("user", ac.RESUME_TEXT), USAGE)
         self.assertTrue(st["resume_confirmed"])
-        self.assertEqual(st["cdp_switch_port"], 0)
+        self.assertFalse(st["cdp_switched"])
         self.s.routes["MAIN"] = "/local/" + OTHER
         self.s.running = True
         st = scan(*([USAGE] * 79))
@@ -768,7 +849,7 @@ class ActionTests(IsolatedMonitor):
         self.assertEqual(scan()["resume_stage"], "stopping")
         self.assertEqual(scan(ABORT)["resume_stage"], "confirming")
         self.assertEqual(scan(BEGIN_COMPACT, compacted(), END_COMPACT)["resume_stage"], "sent")
-        self.assertTrue(scan(started(), msg("user", ac.RESUME_TEXT))["resume_confirmed"])
+        self.assertTrue(scan(started(), msg("user", ac.RESUME_TEXT), USAGE)["resume_confirmed"])
         for _ in range(4):
             scan()
         self.assertEqual(self.s.clicks, ["Stop", "Compact", "Resume"] * 2)
@@ -776,10 +857,11 @@ class ActionTests(IsolatedMonitor):
 
     def test_legacy_confirmed_return_only_releases_the_unused_window(self):
         self.st.update(resume_confirmed=True, compacted=1, cdp_switch_port=self.port, resp=0)
-        for count, expected in ((0, 0), (80, self.port)):
+        del self.st["cdp_switched"]
+        for count, expected in ((0, False), (80, True)):
             self.st["resp"] = count
             self.assertTrue(ac.save_states(self.states))
-            self.assertEqual(ac.load_states()[str(self.path)]["cdp_switch_port"], expected)
+            self.assertIs(ac.load_states()[str(self.path)]["cdp_switched"], expected)
 
     def test_second_threshold_cannot_switch_away_during_cdp_compaction(self):
         self.cfg.trigger = "cdp"
@@ -805,7 +887,9 @@ class ActionTests(IsolatedMonitor):
 
     def test_real_websocket_recovery_restart_then_one_resume(self):
         self.cfg.trigger = "cdp"
-        self.add(*([USAGE] * 39), started(), msg("assistant", ERROR_TEXT), complete())
+        self.cfg.workspace_recovery = "strict-text"
+        self.st["cwd"] = str(self.root)
+        self.add(*([USAGE] * 39), started(), msg("assistant", ERROR_TEXT), fresh(complete()))
         ac.scan_once(self.states, self.cfg, {}, persist=True)
         self.assertEqual(self.st["resume_stage"], "confirming")
         self.assertTrue(self.st["workspace_recovered"])
@@ -822,14 +906,15 @@ class ActionTests(IsolatedMonitor):
         ac.scan_once(ac.load_states(), self.cfg, {}, persist=True)
         self.assertEqual(self.s.clicks, ["Compact", "Resume"])
 
-    def test_preview_queue_reports_channel_and_port(self):
-        values = dict(panel.DEFAULTS, cdp_port=self.port)
+    def test_preview_queue_reports_channel_and_account_without_port(self):
+        values = dict(panel.DEFAULTS)
         messages = Queue()
-        with patch.object(cdp, "port_open", PORT_OPEN), patch.object(ac, "display_names", return_value={}):
+        with patch.object(ac, "display_names", return_value={}):
             panel.worker(messages, values, report_channel=True)
         kind, _, channel = messages.get_nowait()
         self.assertEqual(kind, "preview-channel")
-        self.assertIn(f":{self.port}", channel)
+        self.assertIn("主账号", channel)
+        self.assertNotIn(str(self.port), channel)
         self.assertIn("已就绪", channel)
         kind, rows, warning = messages.get_nowait()
         self.assertEqual((kind, warning), ("snapshot", ""))
@@ -840,16 +925,21 @@ class ActionTests(IsolatedMonitor):
         self.ui.assert_not_called()
 
 
+def fresh(record):
+    return {**record, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+
+
 class RecoveryTests(IsolatedMonitor):
     def setUp(self):
         super().setUp()
         self.cfg = ac.parse_args(["--trigger", "ui", "--resume-after-compact", "--switch-threads"])
-        self.states = {}
-        self.add(*([USAGE] * 39))
+        self.cfg.workspace_recovery = "strict-text"
+        self.path.write_bytes(header(TID, cwd=str(self.root)) + encode(*([USAGE] * 40)))
+        self.states = {str(self.path): self.read()}  # History alone cannot trigger recovery.
 
     def scan(self, *records):
         if records:
-            self.add(*records)
+            self.add(*(fresh(r) for r in records))
         active, failed = ac.scan_once(self.states, self.cfg, self.names, persist=True)
         self.assertFalse(failed)
         self.assertTrue(ac.save_states(self.states))
@@ -857,9 +947,10 @@ class RecoveryTests(IsolatedMonitor):
 
     def test_completed_turn_immediate_recovery_ignores_idle_but_waits_for_confirmation(self):
         self.ui.side_effect = [("COMPOSER-BUSY", "主会话"), ("SELECTED", "主会话"), ("RESUME-REQUESTED", "主会话")]
-        st = self.scan(started(), msg("assistant", ERROR_TEXT + "a" * 600), complete())
+        st = self.scan(started(), msg("assistant", ERROR_TEXT), complete())
         self.assertEqual(st["turn_tools"], 0)
-        self.assertEqual(len(st["last_asst_text"]), 500)
+        self.assertNotIn("last_asst_text", st)
+        self.assertNotIn(ERROR_TEXT, self.state.read_text(encoding="utf8"))
         self.assertTrue(st["workspace_recovered"])
         self.assertEqual(st["resume_stage"], "compacting")
         self.assertEqual(st["resume_title"], ac.title_hash("主会话"))
@@ -878,7 +969,7 @@ class RecoveryTests(IsolatedMonitor):
         self.states = ac.load_states()
         self.scan()
         self.assertEqual([x.args[0][1] for x in self.ui.call_args_list], ["Compact", "Compact", "Resume"])
-        self.assertTrue(self.scan(started(), msg("user", ac.RESUME_TEXT))["resume_confirmed"])
+        self.assertTrue(self.scan(started(), msg("user", ac.RESUME_TEXT), USAGE)["resume_confirmed"])
         log = Path(ac.LOG_FILE).read_text(encoding="utf8")
         self.assertEqual(log.count("WORKSPACE-RECOVERY thread="), 1)
         self.assertNotIn(ERROR_TEXT, log)
@@ -982,20 +1073,21 @@ class RecoveryTests(IsolatedMonitor):
             if busy:
                 self.add(started(), rec("response_item", type="function_call"))
             st = self.read()
-            for name in ("turn_tools", "last_asst_text", "workspace_turn", "workspace_recovered"):
+            for name in ("turn_tools", "pending_calls", "workspace_turn", "workspace_recovered"):
                 del st[name]
             self.assertTrue(ac.save_states({str(self.path): st}))
             self.states = ac.load_states()
             st = self.states[str(self.path)]
             self.assertEqual(st["turn_tools"], int(busy))
-            self.assertFalse(st["last_asst_text"] or st["workspace_recovered"])
+            self.assertNotIn("last_asst_text", st)
+            self.assertFalse(st["workspace_recovered"])
         self.assertFalse(self.scan(msg("assistant", ERROR_TEXT), complete())["resume_stage"])
         self.ui.assert_not_called()
 
     def test_upgrade_reads_only_cached_prefix_then_applies_appended_completion_once(self):
         self.add(started(), rec("response_item", type="function_call"))
         old = self.read()
-        for field in ("turn_tools", "last_asst_text", "workspace_turn", "workspace_recovered"):
+        for field in ("turn_tools", "pending_calls", "workspace_turn", "workspace_recovered"):
             del old[field]
         self.assertTrue(ac.save_states({str(self.path): old}))
         self.add(rec("response_item", type="web_search_call"), msg("assistant", ERROR_TEXT), complete())
@@ -1011,7 +1103,7 @@ class RecoveryTests(IsolatedMonitor):
     def test_upgrade_does_not_mistake_tool_error_for_zero_tool_reply(self):
         self.add(started(), rec("response_item", type="mcp_tool_call"))
         old = self.read()
-        del old["turn_tools"], old["last_asst_text"]
+        del old["turn_tools"], old["pending_calls"]
         self.assertTrue(ac.save_states({str(self.path): old}))
         self.add(msg("assistant", ERROR_TEXT), complete())
         self.states = ac.load_states()
@@ -1034,7 +1126,7 @@ class RecoveryTests(IsolatedMonitor):
     def test_failed_cache_backfill_blocks_recovery_only_for_unknown_turn(self):
         self.add(started(), rec("response_item", type="custom_tool_call"))
         old = self.read()
-        del old["turn_tools"], old["last_asst_text"]
+        del old["turn_tools"], old["pending_calls"]
         self.assertTrue(ac.save_states({str(self.path): old}))
         with patch.object(ac, "read_records", side_effect=PermissionError("busy")):
             self.states = ac.load_states()
@@ -1065,12 +1157,10 @@ class ConfigTests(IsolatedMonitor):
     def test_arguments_and_old_running_lock_round_trip(self):
         with patch.dict(os.environ, {"CODEX_CDP_PORT": "19223"}):
             cfg = ac.parse_args([])
-            self.assertEqual((cfg.trigger, cfg.cdp_port), ("auto", 19223))
-            self.assertEqual(ac.parse_args(["--cdp-port", "19222"]).cdp_port, 19222)
+            self.assertEqual(cfg.trigger, "auto")
+            self.assertFalse(hasattr(cfg, "cdp_port"))
             for args in [
-                ["--cdp-port", "0"],
-                ["--cdp-port", "65536"],
-                ["--cdp-port", "x"],
+                ["--cdp-port", "19222"],
                 ["--once", "--trigger", "cdp", "--resume-after-compact"],
             ]:
                 with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
@@ -1082,25 +1172,22 @@ class ConfigTests(IsolatedMonitor):
                 ac.publish_config(cfg)
                 self.assertEqual(ac.running_config(), cfg)
             old = ac.parse_args(["--trigger", "ui"])
-            del old.cdp_port
+            old.cdp_port = 19223
             ac.publish_config(old)
             self.assertEqual(ac.running_config().trigger, "ui")
-            self.assertEqual(ac.running_config().cdp_port, 19222)
+            self.assertFalse(hasattr(ac.running_config(), "cdp_port"))
 
-    def test_panel_legacy_settings_and_custom_port(self):
+    def test_panel_legacy_settings_discard_only_the_obsolete_port(self):
         with patch.object(panel, "SETTINGS", self.root / "settings.json"):
-            old = dict(panel.DEFAULTS, threshold=65)
-            del old["cdp_port"]
-            ac.write_json(str(panel.SETTINGS), old)
-            values = panel.load_settings()
-            self.assertEqual(values["threshold"], 65)
-            self.assertEqual(values["cdp_port"], 19222)
-            for bad in (0, True, "19222", 65536):
-                with self.assertRaises(ValueError):
-                    panel.options(dict(values, cdp_port=bad))
-            values["cdp_port"] = 19223
-            cfg = ac.parse_args(panel.options(values))
-            self.assertEqual((cfg.trigger, cfg.cdp_port), ("auto", 19223))
+            expected = dict(panel.DEFAULTS, threshold=65, thread=TID, switch_threads=False)
+            for old in (expected, dict(expected, cdp_port=19223), dict(expected, cdp_port="invalid")):
+                ac.write_json(str(panel.SETTINGS), old)
+                values = panel.load_settings()
+                self.assertEqual(values, expected)
+                self.assertNotIn("--cdp-port", panel.options(values))
+                cfg = ac.parse_args(panel.options(values))
+                self.assertEqual(cfg.trigger, "auto")
+                self.assertEqual(cfg.threads, [TID])
 
     def test_switch_cooldown_allows_activation_without_new_uri_and_preserves_timer(self):
         cfg = ac.parse_args(["--switch-threads", "--trigger", "ui", "--resume-after-compact"])
@@ -1119,42 +1206,106 @@ class ConfigTests(IsolatedMonitor):
     @unittest.skipUnless(os.name == "nt", "Windows only")
     def test_launcher_never_starts_on_conflict_or_unknown_state(self):
         with (
-            patch.object(ac, "HERE", str(self.root)),
             patch.object(launcher, "find_codex") as find,
             patch.object(launcher.subprocess, "Popen") as popen,
-            patch.object(launcher, "port_free") as free,
-            patch.object(launcher, "conflict") as conflict,
-            patch.object(cdp, "cdp_status", return_value={"pages": 0}),
+            patch.object(launcher, "running_instances", return_value={123: ac.PROFILE.web_dir}) as running,
+            patch.object(cdp, "cdp_status", return_value={"pages": 0}) as status,
         ):
-            free.return_value = False
-            self.assertFalse(launcher.start_codex()[0])
-            conflict.assert_not_called()
-            free.return_value = True
-            conflict.return_value = True
             self.assertIn("手动退出", launcher.start_codex()[1])
-            conflict.side_effect = subprocess.TimeoutExpired("ps", 5)
+            status.return_value = {"pages": 1}
+            self.assertTrue(launcher.start_codex()[0])
+            running.side_effect = subprocess.TimeoutExpired("ps", 5)
             self.assertFalse(launcher.start_codex()[0])
             find.assert_not_called()
             popen.assert_not_called()
 
     @unittest.skipUnless(os.name == "nt", "Windows only")
-    def test_launcher_rechecks_and_uses_only_requested_loopback_port(self):
+    def test_launcher_rechecks_and_waits_for_new_handshake_in_secondary_profile(self):
+        account = profiles.Profile(self.root / ".codex-account", self.root / "Codex-Account", "account")
+        main = {1: ac.PROFILE.web_dir}
+        both = {**main, 2: account.web_dir}
+        old, fresh = cdp.Endpoint(33333, BROWSER_PATH), cdp.Endpoint(34567, "/devtools/browser/" + OTHER)
         with (
-            patch.object(ac, "HERE", str(self.root)),
+            patch.object(ac, "PROFILE", account),
             patch.object(launcher, "find_codex", return_value=Path("ChatGPT.exe")),
             patch.object(launcher.subprocess, "Popen") as popen,
-            patch.object(launcher, "port_free", return_value=True),
-            patch.object(launcher, "conflict", side_effect=[False, True, False, False]),
-            patch.object(cdp, "cdp_status", return_value={"pages": 1}),
+            patch.object(launcher, "running_instances", side_effect=[main, both, main, main]),
+            patch.object(cdp, "discover", side_effect=[None, old, old, None, fresh]),
+            patch.object(cdp, "cdp_status", side_effect=[{"pages": 0}, {"pages": 1}]) as status,
+            patch.object(launcher.time, "sleep"),
         ):
-            self.assertFalse(launcher.start_codex(19223)[0])
+            self.assertFalse(launcher.start_codex()[0])
             popen.assert_not_called()
-            self.assertTrue(launcher.start_codex(19223)[0])
+            self.assertTrue(launcher.start_codex()[0])
             popen.assert_called_once()
+            self.assertEqual(status.call_count, 2)
+            status.assert_called_with(fresh)
             self.assertEqual(
                 popen.call_args.args[0],
-                ["ChatGPT.exe", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=19223"],
+                ["ChatGPT.exe", f"--user-data-dir={account.web_dir}", "--remote-debugging-address=127.0.0.1",
+                 "--remote-debugging-port=0"],
             )
+            env = popen.call_args.kwargs["env"]
+            self.assertEqual(env["CODEX_HOME"], str(account.home))
+            self.assertEqual(env["CODEX_ELECTRON_USER_DATA_PATH"], str(account.electron_dir))
+
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_browser_directory_and_windows_quoting(self):
+        fallback = self.root / "Codex" / "web" / "Codex"
+        other = self.root / "Codex-Account" / "web" / "Codex"
+        exe = str(self.root / "OpenAI.Codex_1" / "app" / "ChatGPT.exe")
+        entry = {"ExecutablePath": exe, "ProcessId": 10, "CommandLine": f'"{exe}"'}
+        for flags in (f'--user-data-dir="{other}"', f'"--user-data-dir={other}"', f'--user-data-dir "{other}"'):
+            rows = [entry, dict(entry, ProcessId=11, CommandLine=f'"{exe}" {flags}'),
+                    dict(entry, ProcessId=12, CommandLine=f'"{exe}" --type=renderer {flags}'),
+                    dict(entry, ProcessId=13, ExecutablePath=str(self.root / "bin" / "codex.exe"))]
+            with patch.dict(os.environ, {"APPDATA": str(self.root)}), \
+                    patch.object(profiles, "windows_query", return_value=json.dumps(rows)):
+                instances = profiles.running_instances()
+                self.assertEqual(instances, {10: fallback, 11: other})
+                self.assertEqual(launcher.matching_instances(str(other).upper() + "\\"), [11])
+                self.assertEqual(launcher.matching_instances(str(other) + "-old"), [])
+        for flag in ("--user-data-dir=", "--user-data-dir", "--user-data-dir=relative"):
+            with self.assertRaises(OSError):
+                profiles.browser_dir([exe, flag], fallback)
+
+    def test_refresh_transient_cim_rows_and_block_persistent_unknown_processes(self):
+        incomplete = [{"ProcessId": 42, "ExecutablePath": None, "CommandLine": None}]
+        with patch.object(profiles, "_process_snapshot", side_effect=[incomplete, []]):
+            self.assertEqual(profiles.running_instances(), {})
+        with patch.object(profiles, "_process_snapshot", return_value=incomplete), self.assertRaises(OSError):
+            profiles.running_instances()
+
+    def test_automatic_profile_selection_and_settings_isolation(self):
+        env = {"APPDATA": str(self.root), "CODEX_ELECTRON_USER_DATA_PATH": str(self.root / "Codex-Account")}
+        with patch.object(Path, "home", return_value=self.root), patch.dict(os.environ, env):
+            main = profiles.profile_for(self.root / ".codex")
+            other = profiles.profile_for(self.root / ".codex-account")
+            custom = profiles.profile_for(self.root / "another")
+            self.assertEqual(main.web_dir, self.root / "Codex" / "web" / "Codex")
+            self.assertEqual(other.web_dir, self.root / "Codex-Account" / "web" / "Codex")
+            self.assertEqual(main.prefix, "")
+            self.assertEqual(len({main.prefix, other.prefix, custom.prefix}), 3)
+            self.assertIsNone(custom.web_dir)
+            with patch.dict(os.environ, {"CODEX_ELECTRON_USER_DATA_PATH": str(self.root / "Third")}):
+                self.assertEqual(profiles.profile_for(custom.home).web_dir, self.root / "Third" / "web" / "Codex")
+            for profile in (other, custom):
+                with patch.object(ac, "PROFILE", profile):
+                    self.assertEqual(ac.channel_config(self.cfg).trigger, "cdp")
+                    self.assertIsNone(ac.channel_config(self.cfg).endpoint)
+
+    def test_malformed_or_stale_file_does_not_fall_back(self):
+        web = ac.PROFILE.web_dir
+        web.mkdir(parents=True)
+        with socket.socket() as held, patch.object(cdp, "CONNECT_TIMEOUT", 0.04):
+            held.bind((cdp.HOST, 0))
+            for payload in ("", "123", f"{held.getsockname()[1]}\n{BROWSER_PATH}"):
+                (web / cdp.DISCOVERY_FILE).write_text(payload, encoding="ascii")
+                cfg, text = ac.channel_status(self.cfg)
+                self.assertEqual(cfg.trigger, "cdp")
+                self.assertIn("未就绪", text)
+                self.assertEqual(ac.cdp_action(self.read(), cfg, "Compact"), "CDP-UNAVAILABLE")
+            self.ui.assert_not_called()
 
 
 if __name__ == "__main__":
