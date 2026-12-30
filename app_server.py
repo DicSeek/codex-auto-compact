@@ -11,7 +11,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from cdp_compact import LocalWebSocket, THREAD, _Wire, _remaining
+from app_version import VERSION
+from cdp_compact import THREAD, LocalWebSocket, _remaining, _Wire
 from codex_profile import path_key, same_dir
 
 DEADLINE = 4.0
@@ -104,7 +105,7 @@ class Client(LocalWebSocket):
         super().__init__(_ControlWire(home, deadline), "/", deadline)
         self.changed = set()
         try:
-            info = self.rpc("initialize", {"clientInfo": {"name": "codex-auto-compact", "version": "2.0.0"}})
+            info = self.rpc("initialize", {"clientInfo": {"name": "codex-auto-compact", "version": VERSION}})
             reported = info.get("codexHome")
             if not isinstance(reported, str) or not os.path.isabs(reported) or not same_dir(reported, home):
                 raise Rejected("wrong profile")
@@ -120,7 +121,7 @@ class Client(LocalWebSocket):
         while True:
             reply = self._message()
             if not isinstance(reply, dict):
-                raise ValueError("bad message")
+                raise ValueError("bad message")  # noqa: TRY004 - malformed wire data, not a caller type error
             if "method" in reply:
                 if "id" in reply:  # Never answer an approval, elicitation or tool request.
                     raise ValueError("unexpected server request")
@@ -133,7 +134,7 @@ class Client(LocalWebSocket):
             if "error" in reply:
                 raise Rejected(method)
             if not isinstance(reply.get("result"), dict):
-                raise ValueError("bad result")
+                raise ValueError("bad result")  # noqa: TRY004 - malformed wire data
             return reply["result"]
 
     def loaded(self):
@@ -182,7 +183,8 @@ def check_target(client, st, action, allow_child):
         return Result("ID-MISMATCH")
     digest = hashlib.blake2s((client.key + tid + session).encode(), digest_size=16).hexdigest()
     binding = "native:" + digest
-    if st["resume_title"] not in ("", "pending", binding):
+    if (st["resume_title"] not in ("", "pending", binding)
+            or (action == "Compact" and st.get("fired_binding") and st["fired_binding"] != binding)):
         return Result("NATIVE-INSTANCE-CHANGED")
     status = thread.get("status")
     if not isinstance(status, dict) or status.get("type") not in ("active", "idle"):

@@ -7,12 +7,16 @@ import os
 import re
 import time
 
+RESUME_TEXT = ("请从刚才中断的位置继续完成原任务。先实际读取工作目录，核对进度和仍在运行的操作，避免重复执行。"
+               "如果访问失败，请报告具体操作和错误，区分本地工作区与部署环境。如原任务已完成或已取消，请不要重新执行。")
 MAX_TOKENS = 10**10
 MAX_PENDING = 256
 MAX_HISTORY = 80
 MAX_PLAN = 64
 HOSTED = {"web_search_call", "image_generation_call", "file_search_call", "code_interpreter_call"}
 TERMINAL = {"completed", "failed", "cancelled", "canceled", "interrupted", "declined"}
+FAILED = (TERMINAL - {"completed"}) | {"error", "rejected", "aborted", "timed_out", "timeout"}
+EXIT_FAILURE = re.compile(r"(?:exit code|Process exited with code)\s*:?\s*[+-]?[1-9]\d*\b", re.IGNORECASE)
 TOOL_ITEMS = {"CommandExecution", "FileChange", "McpToolCall", "DynamicToolCall", "WebSearch", "ImageGeneration"}
 WORKSPACE_CODES = {"workspace_unavailable", "workspace_not_attached", "workspace_context_unavailable"}
 # Legacy text matching is opt-in. Only accept a direct, complete failure report.
@@ -20,7 +24,7 @@ FAILURE = re.compile(
     r"(?:我)?(?:当前|目前|现在)?(?:确实)?无法访问(?:本地)?工作区(?:[及和与]部署环境)?"
     r"(?:[，,。]\s*(?:因此|所以)?(?:暂时)?(?:无法|不能)继续(?:执行)?(?:此|当前|这项)?(?:任务|操作)?)?[。.!！]?"
 )
-COMPLETION_CLAIM = re.compile(r"(?:任务|操作|工作|问题)?(?:均|全|全部|都)?已(?:经)?(?:完成|解决|处理完毕)|^(?:all )?done[.! ]*$", re.I)
+COMPLETION_CLAIM = re.compile(r"(?:任务|操作|工作|问题)?(?:均|全|全部|都)?已(?:经)?(?:完成|解决|处理完毕)|^(?:all )?done[.! ]*$", re.IGNORECASE)
 READ_ONLY = {"read_file", "list_dir", "grep_files", "web_search", "view_image", "update_plan", "list_agents"}
 
 
@@ -36,7 +40,8 @@ def fields():
         "checkpoint_results": 0, "checkpoint_total": 0,
         "verification": "", "verify_turn": "", "verify_at": 0.0, "verify_activity_ns": 0,
         "verify_reason": "", "verify_progress": 0, "verify_repeat": False, "verify_claim": False,
-        "verify_failed": False, "verify_started": False, "verify_user_seen": False,
+        "verify_failed": False, "verify_started": False, "verify_user_seen": False, "receipt_pending": False,
+        "delivery_issue": "",
         "alert_code": "", "alert_at": 0.0, "blocked_since": 0.0, "wait_since": 0.0,
         "read_error": "", "read_error_at": 0.0,
     }
@@ -115,9 +120,9 @@ def usage(st, payload, event=False):
     cumulative = info.get("total_token_usage")
     seq = cumulative.get("total_tokens") if isinstance(cumulative, dict) else None
     tag = digest(str((used, seq if number(seq) else None)))
-    if event and st["busy"] and tag != st["usage_tag"] and st["turn_responses"] == 0:
-        if st["usage_tag"] or st["turn_messages"] or st["turn_tools"]:
-            st["turn_token_events"] += 1
+    if (event and st["busy"] and tag != st["usage_tag"] and st["turn_responses"] == 0
+            and (st["usage_tag"] or st["turn_messages"] or st["turn_tools"])):
+        st["turn_token_events"] += 1
     st.update(context_tokens=used, token_gap=0, token_source="token_count" if event else "usage", usage_tag=tag)
 
 
@@ -136,24 +141,79 @@ def basis(st, cfg):
     return "missing" if mode == "tokens" else "count"
 
 
-def reached(st, cfg, *, urgent=False, near=False):
+def protection_line(cfg):
+    return max(cfg.threshold, cfg.hard_cap - getattr(cfg, "response_headroom", 5))
+
+
+def threshold_hits(st, cfg, *, urgent=False, near=False):
+    """The scheduler, logs and panel use the same predicates, including simultaneous hits."""
     if st["limit_hit"]:
-        return True
+        return ("limit",)
     mode = basis(st, cfg)
+    delta = 5 if near else 0
     if mode == "tokens":
+        hits = []
         # Some providers cap responses independently of tokens (e.g. 100 per session window).
         if getattr(cfg, "threshold_mode", "auto") == "auto":
-            lead = 0 if urgent else getattr(cfg, "response_headroom", 5)
-            if st["resp"] >= max(cfg.threshold, cfg.hard_cap - lead - (5 if near else 0)):
-                return True
+            line = cfg.hard_cap if urgent else protection_line(cfg)
+            if st["resp"] >= max(cfg.threshold, line - delta):
+                hits.append("protection")
         threshold = getattr(cfg, "urgent_percent", 92) if urgent else getattr(cfg, "context_percent", 80)
+        if ratio(st) >= max(1, threshold - delta):
+            hits.append("context")
         margin = getattr(cfg, "reserve_tokens", 0)
-        return (ratio(st) >= max(1, threshold - (5 if near else 0))
-                or bool(margin and st["context_window"] - st["context_tokens"] <= margin))
+        if margin and st["context_window"] - st["context_tokens"] <= margin:
+            hits.append("reserve")
+        return tuple(hits)
     if mode == "missing":
-        return False
+        return ()
     threshold = cfg.hard_cap if urgent else cfg.threshold
-    return max(st["asst"], st["resp"]) >= max(1, threshold - (5 if near else 0))
+    return ("count",) if max(st["asst"], st["resp"]) >= max(1, threshold - delta) else ()
+
+
+def reached(st, cfg, *, urgent=False, near=False):
+    return bool(threshold_hits(st, cfg, urgent=urgent, near=near))
+
+
+def trigger_reason(st, cfg):
+    hits = threshold_hits(st, cfg)
+    if not hits:
+        return ""
+    urgent = threshold_hits(st, cfg, urgent=True)
+    reasons = []
+    for hit in hits:
+        if hit == "limit":
+            reasons.append("服务已报告会话上限")
+        elif hit == "protection":
+            line = f"紧急线 {cfg.hard_cap}" if hit in urgent else f"保护线 {protection_line(cfg)}"
+            reasons.append(f"已达到响应次数{line} 次")
+        elif hit == "context":
+            line = f"紧急线 {cfg.urgent_percent}" if hit in urgent else f"触发线 {cfg.context_percent}"
+            reasons.append(f"上下文占用 {ratio(st):.1f}% 达到{line}%")
+        elif hit == "reserve":
+            remaining = max(0, st["context_window"] - st["context_tokens"])
+            reasons.append(f"剩余 {remaining:,} token 已到预留线 {cfg.reserve_tokens:,}")
+        else:
+            name = "助手消息" if st["asst"] > st["resp"] else "模型响应"
+            line = f"紧急线 {cfg.hard_cap}" if hit in urgent else f"次数阈值 {cfg.threshold}"
+            reasons.append(f"{name} {max(st['resp'], st['asst'])} 次达到{line} 次")
+    return "，".join(reasons)
+
+
+def threshold_summary(st, cfg):
+    mode = basis(st, cfg)
+    usage = f"{ratio(st):.1f}%" if has_tokens(st) else "未上报"
+    count = max(st["resp"], st["asst"])
+    if mode == "count":
+        context = f"上下文 {usage}" if cfg.threshold_mode == "count" else "上下文未上报，按次数判断"
+        return f"{context}   ·   计数 {count} / {cfg.threshold} 次（紧急 {cfg.hard_cap} 次）"
+    context = f"上下文 {usage} / {cfg.context_percent}%（紧急 {cfg.urgent_percent}%）"
+    if cfg.threshold_mode == "auto":
+        responses = f"响应 {st['resp']} 次（保护 {protection_line(cfg)} 次，紧急 {cfg.hard_cap} 次）"
+    else:
+        responses = f"响应 {st['resp']} 次（仅统计）"
+    reserve = f"   ·   预留 {cfg.reserve_tokens:,} token" if cfg.reserve_tokens else ""
+    return f"{context}   ·   {responses}{reserve}"
 
 
 def capacity(st, cfg):
@@ -232,6 +292,17 @@ def plan(st, steps):
     st.update(plan_total=len(steps), plan_done=done, plan_todo=todo)
 
 
+def failed_result(item):
+    """Only use explicit failure fields. A later successful call cannot repair a different call."""
+    if not isinstance(item, dict):
+        return False
+    status = item.get("status")
+    return bool((isinstance(status, str) and status.lower() in FAILED)
+                or item.get("success") is False or item.get("ok") is False
+                or item.get("error") or item.get("is_error") or item.get("isError")
+                or any(item.get(key) not in (None, 0, "0") for key in ("exit_code", "exitCode", "returncode")))
+
+
 def tool_call(st, p, stamp):
     kind = p["type"]
     st["turn_tools"] += 1
@@ -247,8 +318,8 @@ def tool_call(st, p, stamp):
             pass
     if name in ("request_user_input", "request_user_input_async"):
         st["waiting_user"] = True
-    if kind in HOSTED and p.get("status") in ("completed", "failed"):
-        if p["status"] == "completed":
+    if kind in HOSTED and (p.get("status") == "completed" or failed_result(p)):
+        if not failed_result(p):
             st["tool_results"] += 1
         return
     call_id = p.get("call_id") or p.get("id")
@@ -263,7 +334,7 @@ def tool_call(st, p, stamp):
     data = args if isinstance(args, str) else json.dumps(args, sort_keys=True)
     sig = digest(name + "\n" + data) if data and name not in READ_ONLY else ""
     st["pending_calls"] = st["pending_calls"] + [key + ":" + sig]
-    if sig and verifying(st) and sig in st["checkpoint_tools"]:
+    if sig and tracking(st) and sig in st["checkpoint_tools"]:
         st["verify_repeat"] = True
 
 
@@ -291,9 +362,8 @@ def tool_output(st, p, stamp):
         # A detached subprocess can outlive the parent tool response. Wait for a real turn boundary.
         st["tool_uncertain"] = True
         return False
-    if (output is None or p.get("status") in ("failed", "error", "cancelled") or p.get("is_error")
-            or obj.get("error") or obj.get("isError") or obj.get("exit_code") not in (None, 0)
-            or isinstance(output, str) and re.search(r"(?:exit code|Process exited with code)\s*:?\s*[1-9]", output, re.I)):
+    if (output is None or failed_result(p) or failed_result(obj) or failed_result(obj.get("metadata"))
+            or isinstance(output, str) and EXIT_FAILURE.search(output)):
         return False
     sig = row.partition(":")[2]
     if sig:
@@ -333,6 +403,9 @@ def tool_event(st, p, stamp):
             st["pending_events"] = st["pending_events"] + [key]
     else:
         st["pending_events"] = [x for x in st["pending_events"] if x != key]
+        # These events can mirror a response_item. Count successes only on paired outputs.
+        if failed_result(p) or failed_result(item) or failed_result(p.get("result")):
+            progress(st, stamp, failed=True)
 
 
 def tool_guard(st, cfg, now=None):
@@ -367,7 +440,7 @@ def capture(st):
               checkpoint_tools=st["tool_history"], checkpoint_results=st["tool_results"],
               verification="", verify_turn="", verify_reason="", verify_progress=0,
               verify_repeat=False, verify_claim=False, verify_failed=False, verify_started=False,
-              verify_user_seen=False, verify_activity_ns=0, verify_at=0.0)
+              verify_user_seen=False, verify_activity_ns=0, verify_at=0.0, receipt_pending=False, delivery_issue="")
 
 
 def checkpoint_numbers(st):
@@ -382,8 +455,19 @@ def resume_message(st, base):
     nums = checkpoint_numbers(st)
     if not nums:
         return base
-    return (base + "\n接续检查点（用户输入、已完成计划项、待办计划项、已返回成功的工具调用）=" + nums
+    return (base + " 接续检查点（用户输入、已完成计划项、待办计划项、已返回成功的工具调用）=" + nums
             + "。请逐项核对原始要求和计划，先验证已有结果，再执行缺项。提供验证结果，明确仍未完成或无法核实的部分。")
+
+
+def matches_resume(st, base, text):
+    """v2.0.0 used a hard break. Some editors serialized it as Markdown backslash + LF."""
+    expected = resume_message(st, base)
+    if text == expected:
+        return True
+    if expected == base or not text.startswith(base):
+        return False
+    suffix = expected[len(base) + 1:]
+    return text[len(base):].replace("\r\n", "\n") in ("\n" + suffix, "\\\n" + suffix)
 
 
 WATCHING = {"delivered", "executing", "progress"}
@@ -393,8 +477,15 @@ def verifying(st):
     return st["verification"] in WATCHING
 
 
+def tracking(st):
+    # After a timeout only observe the bound turn. Never initiate a second send.
+    return verifying(st) or (st["verification"] == "review" and st["verify_reason"] == "PROGRESS-TIMEOUT"
+                             and st["verify_user_seen"])
+
+
 def delivered(st):
-    st.update(verification="delivered", verify_at=time.time(), verify_user_seen=True,
+    st.update(verification="delivered", verify_at=time.time(), verify_user_seen=True, receipt_pending=False,
+              verify_reason="", delivery_issue="",
               verify_activity_ns=st["last_event_ns"], resume_confirmed=False)
     if st["busy"] and st["turn_id"]:
         st.update(verify_turn=st["turn_id"], verify_started=True)
@@ -405,30 +496,30 @@ def review(st, reason):
 
 
 def progress(st, stamp, *, result=False, failed=False):
-    if not verifying(st) or not st["busy"] or not st["verify_started"] or st["turn_id"] != st["verify_turn"]:
+    if not tracking(st) or not st["busy"] or not st["verify_started"] or st["turn_id"] != st["verify_turn"]:
         return
-    st.update(resume_confirmed=True, verify_activity_ns=max(stamp, st["verify_activity_ns"]), verify_at=time.time())
+    st.update(resume_confirmed=True, verify_activity_ns=max(stamp, st["verify_activity_ns"]), verify_at=time.time(),
+              verify_reason="")
     if result:
         st["verify_progress"] += 1
-    if result or failed:
-        st["verify_failed"] = failed
+    if failed:
+        st["verify_failed"] = True
     st["verification"] = "progress" if st["verify_progress"] else "executing"
 
 
 def finish_verification(st, aborted=False):
-    if not verifying(st):
+    if not tracking(st):
         return
     unverified = set(st["checkpoint_todo"]) - set(st["plan_done"])
     if aborted:
         review(st, "RESUME-ABORTED")
     elif st["verify_repeat"]:
         review(st, "REPEATED-TOOL")
-    elif unverified or st["plan_todo"]:
-        review(st, "PLAN-INCOMPLETE")
     elif st["verify_failed"] or st["pending_calls"] or st["pending_events"] or st["tool_uncertain"]:
         review(st, "TOOL-UNVERIFIED")
+    elif unverified or st["plan_todo"]:
+        review(st, "PLAN-INCOMPLETE")
     elif not st["verify_progress"]:
         review(st, "CLAIM-ONLY" if st["last_claim"] else "NO-PROGRESS")
     else:
         st.update(verification="evidence", verify_reason="")
-

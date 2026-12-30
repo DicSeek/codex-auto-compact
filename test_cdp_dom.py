@@ -2,10 +2,13 @@
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import cdp_compact as cdp
+import compact_policy as policy
 from test_regressions import OTHER, TID
 
 # The desktop renderer keeps index.html even after the active thread changes.
@@ -108,6 +111,87 @@ def browser_path():
 
 @unittest.skipUnless(os.name == 'nt', 'Windows renderer test')
 class ComposerDOMTests(unittest.TestCase):
+    def test_real_insert_and_click_once_for_plain_and_checkpoint(self):
+        """Use a private browser and the production Input.insertText / beforeinput path."""
+        exe = browser_path()
+        if not exe:
+            self.skipTest("Requires Chromium")
+        with tempfile.TemporaryDirectory(prefix="compact-input-") as directory:
+            root = Path(directory)
+            page_file = root / "index.html"
+            html = PAGE.partition("<script>")[0].replace("@TID@", TID).replace("@OTHER@", OTHER)
+            page_file.write_text(html + r"""<script>
+const editor=document.querySelector('#current .ProseMirror'), send=document.querySelector('#current button');
+const submitted=[];
+const reset=()=>{editor.innerHTML='<p><br class="ProseMirror-trailingBreak"></p>';
+                 send.setAttribute('aria-disabled','true'); return true};
+editor.oninput=()=>send.setAttribute('aria-disabled', String(!editor.textContent));
+send.onclick=()=>{submitted.push(editor.innerText);reset()};
+</script>""", encoding="utf8")
+            profile = root / "profile"
+            child = subprocess.Popen(
+                [str(exe), "--headless", "--no-first-run", "--no-default-browser-check", "--disable-extensions",
+                 "--disable-background-networking", "--disable-component-update", "--disable-gpu",
+                 f"--user-data-dir={profile}", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
+                 page_file.as_uri()], creationflags=subprocess.CREATE_NO_WINDOW,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                deadline = time.monotonic() + 15
+                while not (endpoint := cdp.discover(profile)):
+                    self.assertIsNone(child.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+                with cdp.CDP(endpoint, time.monotonic() + 30) as browser:
+                    while True:
+                        matches = [t for t in browser.call("Target.getTargets")["targetInfos"]
+                                   if t["type"] == "page" and t["url"] == page_file.as_uri()]
+                        if matches:
+                            break
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.05)
+                    self.assertEqual(len(matches), 1)
+                    page = browser.attach(matches[0]["targetId"])
+                    while not page.evaluate("document.readyState==='complete' && typeof submitted==='object'"):
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.05)
+                    # Only substitute the desktop location. Focus, insertion, rich checks and click are real.
+                    dom = "((location)=>" + cdp._DOM + ")({pathname:'/index.html',href:'app://-/index.html'})"
+                    with patch.object(cdp, "_DOM", dom):
+                        self.check_sends(page)
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                child.wait(timeout=10)
+
+    def check_sends(self, page):
+        def submit(text):
+            return cdp._operate(page, "/local/" + TID, "Resume", lambda: "", text)
+
+        st = policy.fields()
+        st.update(checkpoint_results=80, checkpoint_todo=[policy.digest("pending")])
+        message = policy.resume_message(st, cdp.RESUME_TEXT)
+        self.assertEqual(submit(cdp.RESUME_TEXT), "RESUME-REQUESTED")
+        self.assertEqual(submit(message), "RESUME-REQUESTED")
+        self.assertEqual(page.evaluate("submitted"), [cdp.RESUME_TEXT, message])
+        self.assertTrue(page.evaluate("(editor.innerHTML='<p>draft</p><p>content</p>',true)"))
+        self.assertEqual(submit(message), "COMPOSER-BUSY")
+        self.assertEqual(page.evaluate("editor.innerHTML"), "<p>draft</p><p>content</p>")
+        self.assertTrue(page.evaluate("(reset(),send.setAttribute('data-attachment-id','file'),true)"))
+        self.assertEqual(submit(message), "COMPOSER-BUSY")
+        self.assertEqual(page.evaluate("submitted.length"), 2)
+        self.assertTrue(page.evaluate("""(()=>{
+            send.removeAttribute('data-attachment-id');send.className='new-class';editor.className='new-class';
+            editor.setAttribute('role','textbox');editor.setAttribute('aria-multiline','true');
+            send.setAttribute('data-testid','stop-button');return true})()"""))
+        self.assertEqual(submit(message), "SEND-UNKNOWN")
+        self.assertTrue(page.evaluate("(send.setAttribute('data-testid','send-button'),true)"))
+        self.assertEqual(submit(message), "RESUME-REQUESTED")
+        self.assertTrue(page.evaluate("(send.after(send.cloneNode(true)),true)"))
+        self.assertEqual(submit(message), "AMBIGUOUS")
+        self.assertTrue(page.evaluate("(editor.after(editor.cloneNode(true)),true)"))
+        self.assertNotEqual(submit(message), "RESUME-REQUESTED")
+        self.assertEqual(page.evaluate("submitted.length"), 3)
+
     def test_real_hidden_idle_portal_and_sidebar_guards(self):
         browser = browser_path()
         if not browser:

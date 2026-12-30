@@ -4,7 +4,13 @@
 
 Monitor long local Codex threads, select `/compact` at a configurable threshold and optionally resume interrupted work. The direct connection uses the Chrome DevTools Protocol (CDP) on loopback. It can operate while the Codex window is minimized. This is an independent community project unaffiliated with OpenAI. The panel, the continuation prompt and the workspace-error pattern are currently in Chinese.
 
-## Portable v2.0.0 for Windows x64
+## Portable v2.0.1 for Windows x64
+
+Checkpoints use a single line. The monitor accepts the previous hard-break format and tracks delivery, execution and tool results separately. A failed tool remains flagged through the turn. A late matching receipt can restore tracking without a second send. Native retry checks the original instance, thread and turn before submission.
+
+Saved settings without `threshold_mode` keep their previous count policy. New installs use automatic mode. The panel shows capacity, response protection, urgent limits and the condition that was met. The default response guard can trigger at 90 responses even at 20% context usage.
+
+Each new monitor also locks `.codex-auto-compact.lock` in its `CODEX_HOME`. Other copies can preview the same profile. Stop the original monitor in its own installation. A crash releases the lock. Close legacy monitors before upgrading. The `--dry-run --stop` combination leaves the monitor running.
 
 Extract all files together. Double-click CodexAutoCompact.exe to preview, then press 启动监控. Use --start for immediate monitoring. No Python installation or Codex restart is required. Auto mode prefers sessions already hosted by the local service, with up to three concurrent operations. Desktop actions run sequentially.
 

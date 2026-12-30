@@ -1,7 +1,5 @@
 """Build the source and portable Windows archives in a fresh, isolated staging directory."""
-import hashlib
 import os
-import re
 import struct
 import subprocess
 import sys
@@ -13,8 +11,8 @@ from pathlib import Path
 import build_release as source
 
 APP = "CodexAutoCompact"
-VERSION = re.search(r'^VERSION = "(\d+\.\d+\.\d+)"$', source.payload("auto_compact.py").decode(), re.M)[1]
-ARCHIVE = f"Codex-Auto-Compact-v{VERSION}-Windows-x64-Portable.zip"
+VERSION = source.VERSION
+ARCHIVE = source.PORTABLE
 EXTRAS = ("LICENSE", "auto_compact.ico", "uia_compact.ps1", "Portable.txt")
 
 
@@ -93,18 +91,31 @@ def build(work):
 def main():
     if sys.platform != "win32":
         raise SystemExit("Build the portable archive on Windows x64")
+    source.validate_versions()
+    commit = source.revision()
     output = source.ROOT / "dist" / ("v" + VERSION)
     output.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         work = Path(tmp)
         archive = build(work)
-        source.main(work)
-        checks = work / "SHA256SUMS.txt"
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        checks.write_bytes(checks.read_bytes() + f"{digest}  {archive.name}\n".encode("ascii"))
-        for item in (work / source.NAME, archive, checks):
+        source.main(work, commit=commit)
+        outputs = source.metadata(work, commit, (source.NAME, archive.name))
+        for name, content in outputs.items():
+            (work / name).write_bytes(content)
+        # Refresh the unversioned download alongside the versioned pair from the exact same ZIP.
+        alias = output.parent
+        stable = work / "stable"
+        stable.mkdir()
+        (stable / source.NAME).write_bytes((work / source.NAME).read_bytes())
+        for name, content in source.metadata(stable, commit, (source.NAME,)).items():
+            (stable / name).write_bytes(content)
+        if source.revision() != commit:
+            raise ValueError("Source revision changed during build")
+        for item in (work / source.NAME, archive, work / source.INFO, work / source.CHECKS):
             os.replace(item, output / item.name)
-        print(f"SHA-256 {digest}  {archive.name}")
+        for name in (source.NAME, source.INFO, source.CHECKS):
+            os.replace(stable / name, alias / name)
+        print(f"SHA-256 {source.digest(output / ARCHIVE)}  {archive.name}")
 
 
 if __name__ == "__main__":

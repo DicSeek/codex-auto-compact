@@ -26,8 +26,7 @@ THREAD = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 BROWSER_PATH = re.compile(r"/devtools/browser/" + THREAD.pattern)
 DISCOVERY_FILE = "DevToolsActivePort"
 MAX_DISCOVERY = 256
-RESUME_TEXT = ("请从刚才中断的位置继续完成原任务。先实际读取工作目录，核对进度和仍在运行的操作，避免重复执行。"
-               "如果访问失败，请报告具体操作和错误，区分本地工作区与部署环境。如原任务已完成或已取消，请不要重新执行。")
+RESUME_TEXT = compact_policy.RESUME_TEXT
 COMMAND = "/compact"
 
 
@@ -337,6 +336,13 @@ _SURFACE = r"""
   const visible = el => el.getClientRects().length > 0 && !el.closest('[hidden],[inert],[aria-hidden="true"]') &&
     el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true});
   const all = selector => [...document.querySelectorAll(selector)].filter(visible);
+  // A class rename is recoverable only inside a verified composer. Keep competing candidates
+  // in the set so that a second visible editor or primary action always blocks mutation.
+  const roots = '[data-codex-composer-root],[data-testid="composer"],[data-composer]';
+  const outsideHistory = el => !el.closest('article,[data-message-id],nav,aside,[role=dialog],[aria-modal=true]');
+  const inputsForPage = () => all('[contenteditable="true"]').filter(el => outsideHistory(el) &&
+    (el.classList.contains('ProseMirror') || (el.closest(roots) &&
+      el.matches('#prompt-textarea,[data-testid="composer-input"],[role="textbox"][aria-multiline="true"]'))));
   const enabled = el => !el.matches(':disabled') && !el.closest('[aria-disabled="true"],[inert]');
   const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
   const attr = 'data-app-action-sidebar-thread-';
@@ -347,7 +353,7 @@ _SURFACE = r"""
     (!e.hasAttribute('data-sidebar-archive-thread-id') || e.getAttribute('data-sidebar-archive-thread-id') === id);
   const activePath = () => {
     const raw = location.pathname;
-    const inputs = all('.ProseMirror[contenteditable="true"]');
+    const inputs = inputsForPage();
     const root = inputs.length === 1 && inputs[0].closest('[data-codex-composer-root]');
     const active = sideRows().filter(r => r.getAttribute(attr+'active') === 'true');
     let id = '';
@@ -387,7 +393,7 @@ _LOCATION = "(() => {" + _SURFACE + """
 _DOM = "(({op, path, dest, marker, text}) => {" + _SURFACE + r"""
   const samePage = () => location.href.startsWith('app://-/') && activePath() === path;
   if (!samePage()) return 'SESSION-CHANGED';
-  const editors = all('.ProseMirror[contenteditable="true"]');
+  const editors = inputsForPage();
   if (!editors.length) return 'NO-COMPOSER';
   if (editors.length !== 1) return 'AMBIGUOUS';
   const editor = editors[0];
@@ -400,13 +406,17 @@ _DOM = "(({op, path, dest, marker, text}) => {" + _SURFACE + r"""
   const rich = () => editor.textContent !== read() || editor.childElementCount > 1 || editor.querySelector(
     'br:not(.ProseMirror-trailingBreak),img,video,audio,[contenteditable="false"],[data-attachment-id],[data-mention-id]');
   const label = b => (b.getAttribute('aria-label') || b.innerText || '').trim().replace(/\s+/g, ' ');
-  const composer = editor.closest('[data-codex-composer-root]') || editor.closest('form,[data-testid="composer"],[data-composer]');
-  const buttons = all('button[class*="size-token-button-composer"],button[class*="bg-composer-primary"]')
-    .filter(b => !b.closest('article,[data-message-id]') && (!composer || composer.contains(b)));
+  const composer = editor.closest('[data-codex-composer-root]') || editor.closest(roots) || editor.closest('form');
+  const buttons = all('button').filter(b => outsideHistory(b) && !b.closest('[contenteditable="true"]') &&
+    (!composer || composer.contains(b)) && (b.matches('.size-token-button-composer,.bg-composer-primary') ||
+      (composer && b.closest(roots) === composer &&
+        b.matches('[data-testid="send-button"],[data-testid="stop-button"],[data-testid="composer-submit-button"]'))));
   const stop = buttons.filter(b => /^(stop( generating| response| turn)?|停止(生成|回复|响应)?)$/i.test(label(b)));
   const send = buttons.filter(b => /^(send( message| now| follow-up| prompt)?|发送(消息|后续消息|提示)?|立即发送)$/i.test(
     label(b).replace(/\s*[(（](?:Ctrl\+)?(?:Enter|Return|回车|↵)[)）]$/i, '')));
   const main = [...stop, ...send];
+  if (send.some(b => b.matches('[data-testid="stop-button"]')) ||
+      stop.some(b => b.matches('[data-testid="send-button"]'))) return 'SEND-UNKNOWN';
   const alternative = buttons.some(b => /^(continue( generating)?|resume( task)?|dictate|start dictation|(?:start )?voice mode|use voice|继续(生成|任务)?|恢复任务|(?:开始)?听写|(?:开始|使用)?语音(?:模式|输入)?)$/i.test(label(b)) ||
     (!enabled(b) && b.classList.contains('bg-composer-primary')));
   const form = composer || editor.parentElement;

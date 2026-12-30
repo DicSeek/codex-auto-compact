@@ -30,6 +30,28 @@ class ScriptTests(unittest.TestCase):
     def section(self, start, end):
         return self.source[self.source.index(start):self.source.index(end, self.source.index(start))]
 
+    def test_checkpoint_is_single_line_and_matches_both_other_transports(self):
+        st = ac.new_state("")
+        st.update(checkpoint_done=["done"], checkpoint_todo=["todo"], checkpoint_requests=["a", "b"],
+                  checkpoint_results=80)
+        fixture = "$Checkpoint='2,1,1,80'\n" + self.section("$script:docName =", "function Write-Result")
+        fixture += "Write-Output ([BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($script:resumeText)))"
+        message = bytes.fromhex(self.run_script(fixture).replace("-", "")).decode("utf8")
+        self.assertEqual(message, ac.policy.resume_message(st, ac.RESUME_TEXT))
+        self.assertEqual(message.splitlines(), [message])
+
+    def test_automation_ids_survive_css_change_and_ignore_lookalikes(self):
+        script = self.section("$sendNames =", "function Find-Controls") + r"""
+$ErrorActionPreference='Stop'
+if (-not (Test-ComposerEditor @{ClassName='other';AutomationId='composer-input'})) {throw 'editor id'}
+if (-not (Test-ComposerAction @{ClassName='other';AutomationId='send-button'})) {throw 'send id'}
+if (Test-ComposerAction @{ClassName='not-bg-composer-primary';AutomationId='xsend-button'}) {throw 'unrelated'}
+if (Test-ComposerEditor @{ClassName='ProseMirror-copy';AutomationId='unrelated'}) {throw 'lookalike'}
+if (Test-SendLabel 'Send feedback') {throw 'unrelated action'}
+Write-Output 'PASS'
+"""
+        self.assertEqual(self.run_script(script), "PASS")
+
     def test_complete_script_parses_and_input_class_compiles_without_invoking_it(self):
         fixture = self.section("param(", "$script:docName =") + r"""
 $errors = $null

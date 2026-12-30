@@ -220,7 +220,7 @@ $script:docName = ''
 $script:ownInputTick = $null
 $script:resumeText = [regex]::Unescape('\u8bf7\u4ece\u521a\u624d\u4e2d\u65ad\u7684\u4f4d\u7f6e\u7ee7\u7eed\u5b8c\u6210\u539f\u4efb\u52a1\u3002\u5148\u5b9e\u9645\u8bfb\u53d6\u5de5\u4f5c\u76ee\u5f55\uff0c\u6838\u5bf9\u8fdb\u5ea6\u548c\u4ecd\u5728\u8fd0\u884c\u7684\u64cd\u4f5c\uff0c\u907f\u514d\u91cd\u590d\u6267\u884c\u3002\u5982\u679c\u8bbf\u95ee\u5931\u8d25\uff0c\u8bf7\u62a5\u544a\u5177\u4f53\u64cd\u4f5c\u548c\u9519\u8bef\uff0c\u533a\u5206\u672c\u5730\u5de5\u4f5c\u533a\u4e0e\u90e8\u7f72\u73af\u5883\u3002\u5982\u539f\u4efb\u52a1\u5df2\u5b8c\u6210\u6216\u5df2\u53d6\u6d88\uff0c\u8bf7\u4e0d\u8981\u91cd\u65b0\u6267\u884c\u3002')
 if ($Checkpoint) {
-  $script:resumeText += "`n" + [regex]::Unescape('\u63a5\u7eed\u68c0\u67e5\u70b9\uff08\u7528\u6237\u8f93\u5165\u3001\u5df2\u5b8c\u6210\u8ba1\u5212\u9879\u3001\u5f85\u529e\u8ba1\u5212\u9879\u3001\u5df2\u8fd4\u56de\u6210\u529f\u7684\u5de5\u5177\u8c03\u7528\uff09=') + $Checkpoint + [regex]::Unescape('\u3002\u8bf7\u9010\u9879\u6838\u5bf9\u539f\u59cb\u8981\u6c42\u548c\u8ba1\u5212\uff0c\u5148\u9a8c\u8bc1\u5df2\u6709\u7ed3\u679c\uff0c\u518d\u6267\u884c\u7f3a\u9879\u3002\u63d0\u4f9b\u9a8c\u8bc1\u7ed3\u679c\uff0c\u660e\u786e\u4ecd\u672a\u5b8c\u6210\u6216\u65e0\u6cd5\u6838\u5b9e\u7684\u90e8\u5206\u3002')
+  $script:resumeText += " " + [regex]::Unescape('\u63a5\u7eed\u68c0\u67e5\u70b9\uff08\u7528\u6237\u8f93\u5165\u3001\u5df2\u5b8c\u6210\u8ba1\u5212\u9879\u3001\u5f85\u529e\u8ba1\u5212\u9879\u3001\u5df2\u8fd4\u56de\u6210\u529f\u7684\u5de5\u5177\u8c03\u7528\uff09=') + $Checkpoint + [regex]::Unescape('\u3002\u8bf7\u9010\u9879\u6838\u5bf9\u539f\u59cb\u8981\u6c42\u548c\u8ba1\u5212\uff0c\u5148\u9a8c\u8bc1\u5df2\u6709\u7ed3\u679c\uff0c\u518d\u6267\u884c\u7f3a\u9879\u3002\u63d0\u4f9b\u9a8c\u8bc1\u7ed3\u679c\uff0c\u660e\u786e\u4ecd\u672a\u5b8c\u6210\u6216\u65e0\u6cd5\u6838\u5b9e\u7684\u90e8\u5206\u3002')
 }
 function Write-Result([string]$Code) {
   $sb = New-Object System.Text.StringBuilder
@@ -242,6 +242,17 @@ $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
 $sendNames = @('Send', 'Send message', [regex]::Unescape('\u53d1\u9001'), [regex]::Unescape('\u53d1\u9001\u6d88\u606f'))
 $stopNames = @('Stop', 'Stop generating', 'Stop response', 'Stop turn', [regex]::Unescape('\u505c\u6b62'),
   [regex]::Unescape('\u505c\u6b62\u751f\u6210'), [regex]::Unescape('\u505c\u6b62\u56de\u590d'), [regex]::Unescape('\u505c\u6b62\u54cd\u5e94'))
+
+function Test-ComposerEditor($Info) {
+  return ($Info.ClassName -match '(?:^|\s)ProseMirror(?:\s|$)' -or
+          $Info.AutomationId -cin @('prompt-textarea','composer-input'))
+}
+
+function Test-ComposerAction($Info) {
+  # A stable automation ID may replace CSS tokens. The action label is still mandatory.
+  return ($Info.ClassName -match '(?:^|\s)(?:size-token-button-composer|bg-composer-primary)(?:\s|$)' -or
+          $Info.AutomationId -cin @('send-button','stop-button','composer-submit-button'))
+}
 
 function Test-SendLabel([string]$Name) {
   $label = $Name.Trim() -replace '\s*[\(\uff08](?:Ctrl\+)?(?:Enter|Return|\u56de\u8f66|\u21b5)[\)\uff09]$', ''
@@ -288,6 +299,8 @@ function Test-Session {
   if (-not [string]::Equals($doc.Current.Name, $script:docName, [StringComparison]::Ordinal)) { return 'SESSION-CHANGED' }
   if ($composer.Current.IsOffscreen -or -not $composer.Current.IsEnabled) { return 'NO-COMPOSER' }
   if ($send.Current.IsOffscreen) { return 'NO-SEND-BUTTON' }
+  if (($send.Current.AutomationId -ceq 'stop-button' -and (Test-SendLabel $send.Current.Name)) -or
+      ($send.Current.AutomationId -ceq 'send-button' -and $send.Current.Name -in $stopNames)) { return 'SEND-UNKNOWN' }
   if ($Action -eq 'Stop') {
     if (Test-SendLabel $send.Current.Name) { return 'TURN-NOT-RUNNING' }
     if ($send.Current.Name -notin $stopNames -or -not $send.Current.IsEnabled) { return 'NO-STOP-BUTTON' }
@@ -598,13 +611,13 @@ function Test-SwitchOptions {
 function Test-NavigationDraft($Documents) {
   foreach ($source in $Documents) {
     foreach ($edit in @(Find-Controls $source $control::Edit)) {
-      if ($edit.Current.IsOffscreen -or $edit.Current.ClassName -notmatch '(?:^|\s)ProseMirror(?:\s|$)') { continue }
+      if ($edit.Current.IsOffscreen -or -not (Test-ComposerEditor $edit.Current)) { continue }
       if ((Get-ComposerText $edit) -cne '') { return 'SWITCH-DRAFT' }
     }
     foreach ($button in @(Find-Controls $source $control::Button)) {
       $info = $button.Current
       if (-not $info.IsOffscreen -and $info.IsEnabled -and
-          $info.ClassName -match 'size-token-button-composer|bg-composer-primary' -and
+          (Test-ComposerAction $info) -and
           (Test-SendLabel $info.Name)) { return 'SWITCH-DRAFT' }
     }
   }
@@ -766,13 +779,13 @@ function Start-Compact {
   }
   $hwnd = [IntPtr]$win.Current.NativeWindowHandle
   $editors = @(Find-Controls $doc $control::Edit | Where-Object {
-    $_.Current.ClassName -match '(?:^|\s)ProseMirror(?:\s|$)' -and -not $_.Current.IsOffscreen
+    (Test-ComposerEditor $_.Current) -and -not $_.Current.IsOffscreen
   })
   if (-not $editors.Count) { return 'NO-COMPOSER' }
   if ($editors.Count -ne 1) { return 'AMBIGUOUS' }
   $composer = $editors[0]
   $buttons = @(Find-Controls $doc $control::Button | Where-Object {
-    $_.Current.ClassName -match 'size-token-button-composer|bg-composer-primary' -and -not $_.Current.IsOffscreen
+    (Test-ComposerAction $_.Current) -and -not $_.Current.IsOffscreen
   })
   if (-not $buttons.Count) { return 'NO-SEND-BUTTON' }
   if ($buttons.Count -ne 1) { return 'AMBIGUOUS' }

@@ -253,7 +253,8 @@ class WindowsTests(IsolatedMonitor):
     def setUp(self):
         super().setUp()
         for filename in ("auto_compact.py", "cdp_compact.py", "control_panel.py", "auto_compact.ico", "Start_Auto_Compact.bat",
-                         "app_server.py", "compact_policy.py", "monitor_health.py", "native_config.py",
+                         "app_version.py", "app_server.py", "compact_policy.py", "rollout_events.py", "monitor_health.py",
+                         "native_config.py",
                          "codex_profile.py", "codex_launcher.py", "Stop_Auto_Compact.bat", "install_shortcut.ps1"):
             shutil.copyfile(Path(ac.HERE) / filename, self.root / filename)
         (self.root / "uia_compact.ps1").write_text("throw 'No desktop access permitted'", encoding="ascii")
@@ -324,7 +325,8 @@ Write-Output 'PASS'
         with patch("builtins.open", side_effect=[PermissionError(), FileNotFoundError()]):
             self.assertFalse(ac.monitor_running())
         real_open = open
-        with patch("builtins.open", side_effect=[PermissionError(), real_open(ac.LOCK_FILE, "a+b")]):
+        with patch("builtins.open", side_effect=[PermissionError(), real_open(ac.LOCK_FILE, "a+b"),
+                                                real_open(ac.profile_lock_path(), "a+b")]):
             self.assertTrue(ac.acquire_lock())
         try:
             self.assertTrue(ac.monitor_running())
@@ -364,6 +366,12 @@ try:
     original = dict(app.rows)
     first = app.selected()
     sample = app.rows[first]
+    app.rows[first] = dict(sample, ratio=20, basis='tokens', hits=('protection',), protection=90,
+                           resp=90, thresholds='20% / 80%   紧急 92%   响应 90 次   紧急 95 次', hint='保护线 90 次')
+    app.show_detail()
+    assert '90 / 90' in app.count['text'] and '保护线' in app.hint['text']
+    assert '紧急 95 次' in app.thresholds['text'] and int(app.progress['value']) == 100
+    app.rows[first] = sample
     app.rows = {**{str(n):sample for n in range(3,8)}, **original}
     app.render()
     app.rows = {**{str(n):sample for n in range(3)}, **app.rows}

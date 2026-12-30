@@ -25,6 +25,7 @@ import cdp_compact
 import compact_policy as policy
 import monitor_health
 import native_config
+from app_version import VERSION
 from codex_profile import (
     plain_instance_after,
     powershell,
@@ -32,9 +33,26 @@ from codex_profile import (
     running_instances,
     same_dir,
 )
+from rollout_events import (
+    LIMIT_MARK,
+    RESUME_TEXT,
+    THREAD_ID,
+    activity_ns,
+    apply,
+    awaiting_receipt,
+    clear_cycle,
+    event_ns,
+    file_thread_id,
+    hold_cycle,
+    new_state,
+    observe_cycle,
+    observe_user,
+)
+
+# Preserve the public replay helpers imported by local diagnostics and earlier integrations.
+__all__ = ["LIMIT_MARK", "apply", "event_ns", "main", "new_state", "observe_cycle", "observe_user", "turn_count"]
 
 HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
-VERSION = "2.0.0"
 CODEX_DIR = os.path.abspath(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"))
 PROFILE = profile_for(CODEX_DIR)
 SESSIONS = os.path.join(CODEX_DIR, "sessions")
@@ -43,9 +61,6 @@ LOG_FILE = os.path.join(HERE, PROFILE.prefix + "auto_compact.log")
 LOCK_FILE = os.path.join(HERE, PROFILE.prefix + "daemon.lock")
 STOP_FILE = os.path.join(HERE, PROFILE.prefix + "daemon.stop")
 UI_SCRIPT = os.path.join(HERE, "uia_compact.ps1")
-LIMIT_MARK = "session_turn_limit_exceeded"
-THREAD_ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.IGNORECASE)
-THREAD_SUFFIX = re.compile(r"(" + THREAD_ID.pattern + r")\.jsonl$", re.IGNORECASE)
 LOG_LIMIT = 2 * 1024 * 1024
 TRIGGERS = ("auto", "native", "cdp", "ui", "none")
 BLOCKED = {
@@ -142,8 +157,6 @@ WINDOW_WAIT = {"NOT-ON-SCREEN", "MINIMIZED", "HOME-SCREEN", "NO-FOREGROUND", "NO
 # 目标任务和应用创建的任务可以直接开始，没有新的输入框消息。
 # 未知来源不能作为主动停止的依据，压缩期间也应让位给新任务。
 USER_TRIGGERS = {"composer", "resume_interrupted_task", "goal", "app_tool_create_thread", "app_tool_send_message"}
-COMPACT_TRIGGERS = {"", "compact", "compaction"}
-RESUME_TEXT = cdp_compact.RESUME_TEXT
 CYCLE_STAGES = {"stopping", "compacting", "confirming", "resuming", "sent", "manual"}
 CYCLE_TIMEOUT = 900
 
@@ -171,375 +184,6 @@ def log(msg):
     except OSError as exc:
         say(f"WARN cannot write log: {exc}")
     say(line)
-
-
-def new_state(path):
-    return {
-        **policy.fields(), "state_version": 2, "fired_via": "",
-        "path": path, "thread_id": None, "parent_thread_id": None, "agent_path": None,
-        "cwd": None, "model": None, "session_meta_seen": False, "busy": False, "turn_id": None,
-        "source_subagent": False, "identity_conflict": False, "invalid_lines": 0,
-        "offset": 0, "file_id": 0, "mtime_ns": 0, "last_event_ns": 0, "tail_hash": "", "snapshot_size": 0,
-        "asst": 0, "resp": 0, "compacted": 0, "limit_hit": False,
-        "limit_logged": False, "over_logged": False, "dry_logged": False,
-        "cap_logged": False, "gave_up_logged": False, "no_effect_logged": False,
-        "blocked_note": "", "blocked_log_at": 0.0, "disarmed": False,
-        "pending_compact": False, "text_only": 0, "fired_text_only": 0, "text_only_at": 0.0,
-        "phase": "armed", "fired_at": 0.0, "fired_compacted": 0, "fired_offset": 0, "aborted_compact": "",
-        "attempts": 0, "next_try_at": 0.0, "last_failure": "",
-        "turn_user": False, "turn_responses": 0, "turn_trigger": "", "switch_at": 0.0,
-        "cdp_switched": False,
-        "turn_tools": 0, "turn_tools_known": True,
-        "workspace_recovered": False, "workspace_turn": "",
-        "resume_stage": "", "resume_turn": "", "resume_at": 0.0, "resume_window": 0, "resume_title": "",
-        "resume_confirmed": False, "stop_used": False, "menu_retried": False, "goal_pause": "",
-    }
-
-
-def file_thread_id(path):
-    match = THREAD_SUFFIX.search(os.path.basename(path))
-    return match.group(1).lower() if match else None
-
-
-def clear_cycle(st):
-    # 即使有人提前接手，当前压缩窗口已经发出的停止操作也不能再执行一次。
-    # 确认压缩后，切回原会话只为完成上一次接续，不占用下一次达标时的切换机会。
-    if st["resume_stage"] in ("resuming", "sent") and st["compacted"] == st["resume_window"] + 1:
-        st["cdp_switched"] = False
-    st.update(resume_stage="", resume_turn="", resume_at=0.0, resume_window=0, resume_title="", goal_pause="",
-              aborted_compact="",
-              next_try_at=0.0, blocked_note="", last_failure="", switch_at=0.0)
-
-
-def hold_cycle(st, reason):
-    st.update(resume_stage="manual", last_failure=reason, blocked_note="", next_try_at=0.0, switch_at=0.0)
-
-
-def reset_window_wait(st):
-    """换任务后清除界面等待。已发出的操作和崩溃保护保留自己的退避时间。"""
-    if st["phase"] == "armed" and not st["resume_stage"]:
-        st["switch_at"] = 0.0
-        if st["blocked_note"]:
-            st.update(next_try_at=0.0, blocked_note="")
-
-
-def task_trigger(payload):
-    attribution = payload.get("turn_attribution")
-    trigger = attribution.get("turn_trigger") if isinstance(attribution, dict) else None
-    return trigger if isinstance(trigger, str) else ""
-
-
-def goal_notice(payload, status):
-    meta = payload.get("internal_chat_message_metadata_passthrough")
-    if not isinstance(meta, dict) or meta.get("content_item_kinds") != ["user.goal"]:
-        return False
-    expected = f'<codex_internal_context source="user_goal">\nUser set goal status: "{status}".\n</codex_internal_context>'
-    return message_text(payload.get("content")) == expected
-
-
-def harness_notice(st, p):
-    """Ignore explicitly attributed Codex bookkeeping, never a look-alike user message."""
-    meta = p.get("internal_chat_message_metadata_passthrough")
-    if not isinstance(meta, dict) or not st["turn_id"] or meta.get("turn_id") != st["turn_id"]:
-        return False
-    kinds = meta.get("content_item_kinds")
-    items = meta.get("content_item_metadata")
-    if not isinstance(kinds, list) or not kinds or not isinstance(items, list) or len(kinds) != len(items):
-        return False
-    for kind, item in zip(kinds, items):
-        provenance = item.get("provenance") if isinstance(item, dict) else None
-        if not isinstance(provenance, dict) or provenance.get("hook"):
-            return False
-        if kind == "agents_md.instructions" and provenance.get("type") == "agents_md":
-            continue
-        if provenance.get("type") != "harness" or kind not in ("generic.turn_aborted", "environments.environment_context",
-                                                                 "goal.internal_context", "additional_content.goal_objective"):
-            return False
-    return True
-
-
-def observe_user(st, content):
-    st["workspace_turn"] = ""
-    # A goal notification can arrive after the operator cancelled compaction.
-    # Only a new task, confirmed compaction or approved retry may release that hold.
-    if st["resume_stage"] == "manual" and st["aborted_compact"] and not st["busy"]:
-        return
-    text = content.strip() if isinstance(content, str) else ""
-    matched = text == policy.resume_message(st, RESUME_TEXT)
-    if policy.verifying(st) and matched and not st["resume_confirmed"]:
-        return  # The same delivery may appear as both user_message and response_item.
-    if st["verification"]:
-        st.update(verification="", verify_reason="", verify_turn="", verify_started=False)
-    if st["resume_stage"] == "confirming" and text.lower() == "/compact":
-        return
-    if st["resume_stage"] == "sent" and matched and not st["goal_pause"]:
-        if st["busy"] and st["verify_turn"] and st["verify_turn"] != st["turn_id"]:
-            policy.review(st, "NO-MATCH")
-        else:
-            policy.delivered(st)
-    else:
-        policy.note_user(st, text)
-    if st["resume_stage"]:
-        clear_cycle(st)
-
-
-def observe_cycle(st, kind, payload):
-    """只根据会话增量推进。自然结束、手动压缩和新任务都不能产生继续指令。"""
-    stage = st["resume_stage"]
-    if kind == "compacted":
-        if stage == "confirming" and st["compacted"] == st["resume_window"]:
-            st["resume_stage"] = "resuming"
-        else:
-            clear_cycle(st)
-        return
-    if kind != "event_msg":
-        return
-    event, turn = payload.get("type"), payload.get("turn_id")
-    if event == "thread_goal_updated":
-        if stage == "manual" and st["aborted_compact"]:
-            return
-        goal = payload.get("goal")
-        if (not isinstance(goal, dict) or payload.get("threadId") != st["thread_id"]
-                or goal.get("threadId") != st["thread_id"]):
-            clear_cycle(st)
-        elif stage == "stopping" and st["goal_pause"] == "notice" and goal.get("status") == "paused":
-            st["goal_pause"] = "paused"
-            created = goal.get("createdAt")
-            st["goal_created"] = created if type(created) is int and created > 0 else 0
-        else:
-            if stage == "sent" and st["goal_pause"] == "paused" and goal.get("status") == "active":
-                policy.delivered(st)
-            clear_cycle(st)
-        return
-    if event == "task_started":
-        # 桌面端恢复任务时可能只有开始记录，没有用户消息。不能把它认作独立压缩。
-        if stage == "confirming" and not st["busy"] and task_trigger(payload) in COMPACT_TRIGGERS:
-            return
-        if stage != "sent" or (st["verify_turn"] and st["verify_turn"] != turn) or st["busy"]:
-            clear_cycle(st)
-        return
-    if event not in ("turn_aborted", "task_complete"):
-        return
-    if turn and st["turn_id"] and turn != st["turn_id"]:
-        return
-    if stage == "stopping":
-        if (event == "turn_aborted" and turn and turn == st["turn_id"] == st["resume_turn"]
-                and payload.get("reason") in (None, "interrupted")):
-            if st["goal_pause"] == "notice":
-                hold_cycle(st, "NO-MATCH")
-                return
-            st.update(resume_stage="compacting", next_try_at=0.0, blocked_note="", last_failure="")
-        else:
-            clear_cycle(st)
-    elif stage in ("confirming", "resuming") and (event == "turn_aborted" or payload.get("error")):
-        hold_cycle(st, "NO-MATCH")
-    elif stage == "sent":
-        clear_cycle(st)
-
-
-def activity_ns(st):
-    # Windows 正在写入的文件有时只更新长度。mtime 仍单独用于校验点击前的文件快照。
-    return max(st["mtime_ns"], st["last_event_ns"])
-
-
-def event_ns(value):
-    if not isinstance(value, str) or len(value) > 40:
-        return 0
-    try:
-        # Python 3.9 和 3.10 的 fromisoformat 要求使用显式时区偏移。
-        iso = value[:-1] + "+00:00" if value.endswith("Z") else value
-        date = datetime.fromisoformat(iso)
-        if date.tzinfo is not None:
-            stamp = date.timestamp()
-            if 0 < stamp <= time.time() + 5:
-                return int(stamp * 1e9)
-    except (ValueError, OverflowError, OSError):
-        pass
-    return 0
-
-
-def message_text(content):
-    if isinstance(content, list):
-        return "".join(x["text"] for x in content if isinstance(x, dict) and isinstance(x.get("text"), str))
-    return content if isinstance(content, str) else ""
-
-
-def apply(st, rec):
-    """按写入顺序重放。只认第一条 session_meta，后续可能是父会话的副本。"""
-    if not isinstance(rec, dict):
-        return
-    t = rec.get("type")
-    p = rec.get("payload")
-    if not isinstance(p, dict):
-        return
-    stamp = event_ns(rec.get("timestamp"))
-    st["last_event_ns"] = max(st["last_event_ns"], stamp)
-    if not isinstance(p.get("type", ""), str):
-        st["invalid_lines"] += 1
-        return
-    if (t == "event_msg" and p.get("type") not in ("task_started", "thread_goal_updated")
-            and st["turn_id"] and p.get("turn_id") and p["turn_id"] != st["turn_id"]):
-        return
-    stage = st["resume_stage"]
-    if stage:
-        observe_cycle(st, t, p)
-    if t == "session_meta" and not st["session_meta_seen"]:
-        st["session_meta_seen"] = True
-        st["thread_id"] = file_thread_id(st["path"])
-        if isinstance(p.get("id"), str) and p["id"]:
-            ident = p["id"].lower()
-            if st["thread_id"] and st["thread_id"] != ident:
-                st["identity_conflict"] = True
-            elif THREAD_ID.fullmatch(ident):
-                st["thread_id"] = ident
-        for field in ("parent_thread_id", "agent_path", "cwd"):
-            if isinstance(p.get(field), str):
-                st[field] = p[field]
-        policy.set_window(st, p.get("model_context_window"))
-        # 较早的日志把派生关系放在 source.subagent.thread_spawn 内。
-        source = p.get("source")
-        subagent = source.get("subagent") if isinstance(source, dict) else None
-        st["source_subagent"] = subagent is not None or source == "subagent"
-        spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
-        if isinstance(spawn, dict) and not st["parent_thread_id"]:
-            parent = spawn.get("parent_thread_id")
-            if isinstance(parent, str):
-                st["parent_thread_id"] = parent
-    elif t == "turn_context":
-        policy.set_model(st, p.get("model"))
-        policy.set_window(st, p.get("model_context_window"))
-    elif t == "token_usage_record":
-        st["resp"] += 1
-        if (st["busy"] and (not p.get("turn_id") or p["turn_id"] == st["turn_id"])
-                and (not p.get("thread_id") or p["thread_id"] == st["thread_id"])):
-            st["turn_responses"] += 1
-            policy.progress(st, stamp)
-        if not st["model"] and isinstance(p.get("model"), str):
-            st["model"] = p["model"]
-        policy.usage(st, p)
-    elif t == "compacted":
-        # 包括手动压缩。上一次窗口的冷却、失败和停用标记都在此结束。
-        policy.clear_usage(st)
-        st.update(turn_start_count=0, turn_responses=0, turn_messages=0, turn_limit=False,
-                  alert_code="", alert_at=0.0, blocked_since=0.0, wait_since=0.0, skip_history=False,
-                  workspace_signal="", workspace_ended_ns=0, fired_via="")
-        st.update(compacted=st["compacted"] + 1, asst=0, resp=0, limit_hit=False,
-                  limit_logged=False, over_logged=False, dry_logged=False, pending_compact=False,
-                  cap_logged=False, gave_up_logged=False, no_effect_logged=False, disarmed=False,
-                  phase="armed", attempts=0, next_try_at=0.0, text_only_at=0.0, switch_at=0.0, resume_confirmed=False,
-                  stop_used=False, menu_retried=False, workspace_recovered=False, workspace_turn="", cdp_switched=False,
-                  turn_tools=st["turn_tools"] if st["busy"] else 0,
-                  blocked_note="", blocked_log_at=0.0, last_failure="", text_only=0,
-                  fired_at=0.0, fired_offset=0, fired_compacted=0, fired_text_only=0, aborted_compact="")
-    elif t == "response_item" and p.get("type", "").endswith("_call"):
-        before = st["tool_results"]
-        policy.tool_call(st, p, stamp)
-        policy.progress(st, stamp, result=st["tool_results"] > before)
-    elif t == "response_item" and p.get("type", "").endswith("_call_output"):
-        success = policy.tool_output(st, p, stamp)
-        policy.progress(st, stamp, result=success, failed=not success)
-    elif t == "response_item" and p.get("type") == "message":
-        role = p.get("role")
-        if role == "assistant":
-            st["asst"] += 1
-            if st["busy"]:
-                st["turn_messages"] += 1
-                policy.progress(st, stamp)
-            policy.note_assistant(st, message_text(p.get("content")))
-            st["workspace_turn"] = ""
-        elif role == "user":
-            if harness_notice(st, p):
-                return
-            # 停止目标时依次写入内部通知、目标状态和中断事件。
-            if (stage == "stopping" and st["turn_id"] == st["resume_turn"] and not st["goal_pause"]
-                    and goal_notice(p, "paused")):
-                st["goal_pause"] = "notice"
-                return
-            if stage == "sent" and st["goal_pause"] == "paused" and goal_notice(p, "active"):
-                return
-            content = p.get("content")
-            if isinstance(content, list):
-                content = " ".join(str(x.get("text", "")) for x in content if isinstance(x, dict))
-            if isinstance(content, str) and content.strip().lower() == "/compact":
-                st["pending_compact"] = True
-            if st["busy"]:
-                st["turn_user"] = True
-            observe_user(st, content)
-    elif t == "event_msg":
-        pt = p.get("type")
-        if pt == "task_started":
-            turn = p.get("turn_id") if isinstance(p.get("turn_id"), str) else None
-            if policy.verifying(st):
-                if not turn or st["verify_started"] or (st["verify_turn"] and st["verify_turn"] != turn):
-                    policy.review(st, "NO-MATCH")
-                else:
-                    st.update(verify_turn=turn, verify_started=True)
-            elif st["verification"]:
-                st.update(verification="", verify_reason="", verify_turn="")
-            policy.start_turn(st)
-            policy.set_window(st, p.get("model_context_window"))
-            st.update(busy=True, turn_user=False, turn_responses=0, turn_trigger=task_trigger(p),
-                      turn_tools=0, turn_tools_known=True, workspace_turn="")
-            reset_window_wait(st)
-            st["turn_id"] = turn
-        elif pt == "token_count":
-            policy.usage(st, p, event=True)
-        elif pt == "agent_message" and st["busy"]:
-            policy.note_assistant(st, message_text(p.get("message")))
-            st["turn_messages"] = max(1, st["turn_messages"])
-            policy.progress(st, stamp)
-        elif pt in ("plan_update", "plan_updated"):
-            policy.plan(st, p.get("plan"))
-        elif pt in ("request_user_input", "exec_approval_request", "apply_patch_approval_request"):
-            st["waiting_user"] = True
-        elif pt in ("user_input_received", "approval_resolved"):
-            st["waiting_user"] = False
-        elif pt in ("task_complete", "turn_aborted"):
-            # 迟到的上一轮完成通知不能让新一轮变为空闲。
-            if st["turn_id"] and p.get("turn_id") and p["turn_id"] != st["turn_id"]:
-                return
-            # 用户取消了已启动的独立压缩。等待下一次任务或显式重试，避免再次抢回页面。
-            if (pt == "turn_aborted" and p.get("reason") == "interrupted" and st["busy"]
-                    and st["turn_id"] and p.get("turn_id") == st["turn_id"] and st["phase"] == "fired"
-                    and stage in ("", "confirming") and st["turn_trigger"] in COMPACT_TRIGGERS
-                    and not st["turn_user"] and not st["turn_tools"] and not st["pending_compact"]):
-                st.update(aborted_compact=st["turn_id"], phase="armed")
-                hold_cycle(st, "COMPACT-ABORTED")
-            if st["busy"]:
-                reset_window_wait(st)
-            # 只为当前正常完成的回合留下候选。整批增量读完再判断，避免压缩已被接手的任务。
-            st["workspace_turn"] = ""
-            if isinstance(p.get("last_agent_message"), str) and p["last_agent_message"]:
-                policy.note_assistant(st, p["last_agent_message"])
-            if st["busy"] and st["turn_id"] == st["verify_turn"]:
-                policy.finish_verification(st, pt == "turn_aborted" or bool(p.get("error")))
-            if (pt == "task_complete" and st["busy"] and not stage and not p.get("error")
-                    and not st["pending_compact"] and st["turn_tools_known"] and not st["turn_tools"]
-                    and not st["last_tool_offset"] and not st["verification"] and not st["workspace_recovered"]
-                    and st["workspace_signal"] and st["turn_id"] and p.get("turn_id") == st["turn_id"]):
-                st.update(workspace_turn=st["turn_id"], workspace_ended_ns=stamp)
-            st["last_turn_id"] = st["turn_id"] or ""
-            st.update(busy=False, turn_user=False, turn_responses=0, turn_trigger="")
-            st["turn_id"] = None
-            if st["pending_compact"] and pt == "task_complete":
-                st["text_only"] += 1
-            st["pending_compact"] = False
-            if LIMIT_MARK in str(p.get("error") or ""):
-                st["limit_hit"] = True
-        elif pt == "user_message":
-            if st["busy"]:
-                st["turn_user"] = True
-            observe_user(st, p.get("message"))
-        elif pt == "error":
-            policy.note_error(st, p)
-            if LIMIT_MARK in str(p):
-                st.update(limit_hit=True, turn_limit=st["busy"])
-        elif pt == "thread_settings_applied":
-            settings = p.get("thread_settings")
-            if isinstance(settings, dict) and isinstance(settings.get("model"), str) and settings["model"]:
-                policy.set_model(st, settings["model"])
-        elif st["busy"]:
-            policy.tool_event(st, p, stamp)
 
 
 def tail_hash(stream, offset):
@@ -974,6 +618,9 @@ def channel_config(cfg):
     """每轮固定一次握手。已选择直连时，即使失联也不在其他窗口重复操作。"""
     if cfg.trigger not in ("auto", "cdp") or cfg.dry_run or hasattr(cfg, "endpoint"):
         return cfg
+    # A desktop fallback describes the unowned threads only. Keep the user's channel policy
+    # for native handoffs, including when the panel passes this resolved copy back to us.
+    cfg = argparse.Namespace(**{**vars(cfg), "requested_trigger": cfg.trigger})
     if os.name != "nt" and cfg.trigger == "auto" and PROFILE.web_dir is None:
         return argparse.Namespace(**{**vars(cfg), "trigger": "native"})
     endpoint = cdp_compact.discover(PROFILE.web_dir)
@@ -1252,7 +899,7 @@ def fire(st, cfg, names, blocked=None, stopping=None):
     mark_pending(st, now)
     st["fired_via"] = cfg.trigger
     log(f"FIRED thread={tid} asst={st['asst']} resp={st['resp']} attempt={st['attempts']} "
-        f"code={code} 已选择压缩，等待日志确认")
+        f"code={code} reason={'+'.join(policy.threshold_hits(st, cfg))} 已选择压缩，等待日志确认")
 
 
 def interrupt_enabled(cfg):
@@ -1314,12 +961,16 @@ def recheck_menu(st, now):
         log(f"RESUME-HOLD thread={st['thread_id']} action=Compact code=ROW-NO-EFFECT 请核对会话")
 
 
+def native_allowed(cfg):
+    return getattr(cfg, "requested_trigger", cfg.trigger) in ("auto", "native")
+
+
 def menu_retry_key(st, cfg, names=None):
     """把一次人工确认绑定到界面上看到的那次中断。不会生成新的停止或直接发送。"""
     if (st["resume_stage"] != "manual" or st["last_failure"] not in ("NO-MENU", "ROW-NO-EFFECT", "COMPACT-ABORTED")
             or cfg.dry_run or cfg.once or cfg.trigger == "none"
             or st["busy"] or st["disarmed"] or st["pending_compact"] or st["text_only"] or st["invalid_lines"]
-            or st["offset"] != st["snapshot_size"]
+            or st["offset"] != st["snapshot_size"] or st["read_error"] or policy.tool_guard(st, cfg)
             or not st["session_meta_seen"] or st["identity_conflict"] or is_subagent(st) or not eligible(st, cfg)
             or not st["thread_id"] or file_thread_id(st["path"]) != st["thread_id"]
             or (cfg.threads and st["thread_id"] not in cfg.threads)):
@@ -1329,7 +980,15 @@ def menu_retry_key(st, cfg, names=None):
         if not policy.reached(st, cfg):
             return None
         cfg = channel_config(cfg)
-        if cfg.trigger == "cdp":
+        if st["fired_via"] == "native":
+            if not native_allowed(cfg):
+                return None
+            # v2.0.0 did not retain the binding of an idle request. Its exact aborted turn,
+            # file and current ownership still have to be verified by app_server.check_target.
+            binding = st["fired_binding"] or "native:legacy-idle"
+        elif cfg.trigger == "native":
+            return None
+        elif cfg.trigger == "cdp":
             binding = page_binding(st, cfg)
             if binding == "pending":
                 return None
@@ -1339,6 +998,7 @@ def menu_retry_key(st, cfg, names=None):
                 return None
             binding = title_hash(title)
     elif (not interrupt_enabled(cfg) or not st["stop_used"] or not st["resume_turn"] or not binding
+          or (binding.startswith("native:") and not native_allowed(cfg))
           or st["compacted"] != st["resume_window"]):
         return None
     return (st["thread_id"], st["resume_turn"], binding, st["resume_at"], st["compacted"], st["aborted_compact"],
@@ -1373,7 +1033,7 @@ def approve_menu_retry(st, cfg, approval, names):
             return True
     st.update(resume_stage="compacting", resume_at=time.time(), next_try_at=0.0, blocked_note="", last_failure="",
               switch_at=0.0, phase="armed", menu_retried=True)
-    log(f"MENU-APPROVED thread={st['thread_id']} 已核对原中断记录，本次只重试压缩菜单")
+    log(f"MENU-APPROVED thread={st['thread_id']} 已核对原中断记录，本次只重试压缩")
     return True
 
 
@@ -1392,6 +1052,12 @@ def title_binding_matches(st, names):
 
 
 def binding_matches(st, cfg, names):
+    if st["resume_title"].startswith("native:"):
+        # No RPC on the panel thread. execute() revalidates the actual session, instance,
+        # rollout and latest turn immediately before the mutation, with no UI fallback.
+        return bool(native_allowed(cfg) and st["resume_title"][7:])
+    if cfg.trigger == "native":
+        return False
     if cfg.trigger == "cdp":
         binding = page_binding(st, cfg)
         if binding == "pending" or st["resume_title"].startswith("cdp:"):
@@ -1469,6 +1135,7 @@ def cycle_step(states, st, cfg, names, action, blocked, stopping):
             policy.capture(reserved)
             reserved.update(resume_turn=st["turn_id"], resume_title=fingerprint, resume_window=st["compacted"],
                             stop_used=True)
+        reserved["receipt_pending"] = action in ("Resume", "ResumeGoal")
         hold_cycle(reserved, "ACTION-UNCERTAIN")
         reserved["resume_at"] = time.time()
         if not save_states({**states, st["path"]: reserved}):
@@ -1500,7 +1167,8 @@ def finish_cycle(st, cfg, action, code, fingerprint):
         policy.capture(st)
         st.update(resume_stage="stopping", resume_confirmed=False, resume_turn=st["turn_id"], resume_window=st["compacted"],
                   resume_title=fingerprint, stop_used=True)
-        log(f"INTERRUPT-REQUESTED thread={tid} count={turn_count(st)} 等待原任务中断记录")
+        log(f"INTERRUPT-REQUESTED thread={tid} count={turn_count(st)} reason={'+'.join(policy.threshold_hits(st, cfg))} "
+            f"{policy.trigger_reason(st, cfg)}，等待原任务中断记录")
     elif action == "Compact" and code == "NO-MENU" and not st["menu_retried"]:
         # 尚未点击任何菜单项。给刚切换的页面一次重新加载菜单的机会。
         st.update(menu_retried=True, blocked_note=code, next_try_at=now + MENU_RECHECK, switch_at=0.0)
@@ -1517,12 +1185,14 @@ def finish_cycle(st, cfg, action, code, fingerprint):
         mark_pending(st, now)
         log(f"FIRED thread={tid} via={cfg.trigger} 已请求压缩，确认成功后尝试继续")
     elif action in ("Resume", "ResumeGoal") and code == "RESUME-REQUESTED":
-        st["resume_stage"] = "sent"
+        st.update(resume_stage="sent", receipt_pending=True, delivery_issue="")
         detail = "已点击恢复目标，等待运行状态" if action == "ResumeGoal" else "已点击发送，等待继续指令写入"
         log(f"RESUME-REQUESTED thread={tid} {detail}")
     else:
         if action == "Stop":
             st["stop_used"] = True
+        if action in ("Resume", "ResumeGoal") and code in ("ACTION-UNCERTAIN", "SCRIPT-TIMEOUT"):
+            st["receipt_pending"] = True
         hold_cycle(st, code.partition(" ")[0] or "ACTION-UNCERTAIN")
         log(f"RESUME-HOLD thread={tid} action={action} code={code} 不自动重发，请核对会话")
         return False
@@ -1707,6 +1377,7 @@ def run_native_batch(states, ready, cfg, counts, stopping):
         if action == "Stop":
             policy.capture(safe)
             safe.update(resume_turn=st["turn_id"], resume_window=st["compacted"], stop_used=True)
+        safe["receipt_pending"] = action in ("Resume", "ResumeGoal")
         hold_cycle(safe, "ACTION-UNCERTAIN")
         safe["resume_at"] = time.time()
         reserved[st["path"]] = safe
@@ -1744,13 +1415,15 @@ def run_native_batch(states, ready, cfg, counts, stopping):
                 outcome = finish_cycle(st, native, action, result.code, result.binding)
             else:
                 outcome = fire(st, native, None, result.code)
+                if result.code == "SELECTED":
+                    st["fired_binding"] = result.binding
             failed |= outcome is False
             check_health(st, cfg, time.time())
     # A failed final commit leaves conservative reservations on disk for every in-flight request.
     return not save_states(states) or failed
 
 
-def record_transition(st, previous, stage, known, was_confirmed, verification, fired_at):
+def record_transition(st, previous, stage, known, was_confirmed, verification, fired_at, waiting):
     tid = st["thread_id"]
     if known and st["compacted"] > previous:
         elapsed = f" elapsed={max(0, time.time() - fired_at):.3f}" if fired_at else ""
@@ -1759,11 +1432,13 @@ def record_transition(st, previous, stage, known, was_confirmed, verification, f
         log(f"COMPACT-ABORTED thread={tid} 压缩已中断，等待新任务或人工重试")
     if stage == "stopping" and st["resume_stage"] == "compacting":
         log(f"INTERRUPTED thread={tid} 已确认原任务中断，准备压缩")
-    elif stage == "sent" and st["verification"]:
+    elif waiting and st["verify_user_seen"]:
         log(f"RESUME-DELIVERED thread={tid} 已确认继续指令或目标状态")
+    elif waiting and not awaiting_receipt(st):
+        log(f"RESUME-UNCONFIRMED thread={tid} reason={st['delivery_issue'] or 'NO-MATCH'} 未匹配本次接续，不重发")
     elif stage and not st["resume_stage"]:
         log(f"RESUME-END thread={tid} stage={stage} 已有新进展，取消待执行动作")
-    if not was_confirmed and st["resume_confirmed"] and st["verification"]:
+    if not was_confirmed and st["resume_confirmed"] and st["verify_user_seen"]:
         log(f"RESUMED thread={tid} 已确认接续回合实际执行")
     if st["verification"] != verification and st["verification"] in ("progress", "evidence", "review"):
         log(f"PROGRESS thread={tid} status={st['verification']} results={st['verify_progress']} "
@@ -1799,6 +1474,7 @@ def scan_once(states, cfg, names=None, act=True, persist=False, cancel=None, ret
         try:
             known = st["session_meta_seen"]
             previous, stage = st["compacted"], st["resume_stage"]
+            waiting = awaiting_receipt(st)
             confirmed, verification, fired_at = st["resume_confirmed"], st["verification"], st["fired_at"]
             old_offset, old_file = st["offset"], st["file_id"]
             advance(st, stopping if act else None)
@@ -1813,7 +1489,7 @@ def scan_once(states, cfg, names=None, act=True, persist=False, cancel=None, ret
                     and time.time() - activity_ns(st) / 1e9 > 300):
                 st["skip_history"] = True
             if act:
-                record_transition(st, previous, stage, known, confirmed, verification, fired_at)
+                record_transition(st, previous, stage, known, confirmed, verification, fired_at, waiting)
                 decide(st, cfg, names, ready)
             healthy.append(st)
         except Exception as exc:  # noqa: BLE001 - Isolate malformed rollout extensions per thread.
@@ -1948,6 +1624,14 @@ def blocked_status(st, cfg, remaining):
 
 
 def session_status(st, cfg, names, now=None):
+    status, hint = _session_status(st, cfg, names, now)
+    reason = policy.trigger_reason(st, cfg)
+    if reason and status not in ("子代理", "历史记录", "标识不符", "读取异常", "仅计数", "请核对进度"):
+        hint = f"{reason}。{hint}"
+    return status, hint
+
+
+def _session_status(st, cfg, names, now=None):
     """给当前会话一个最具体的状态和下一步提示，不执行任何动作。"""
     now = time.time() if now is None else now
     cfg = channel_config(cfg)
@@ -2033,7 +1717,7 @@ def session_status(st, cfg, names, now=None):
         mode = "将自动切到此会话" if auto_switch(cfg) else "请将此会话留在前台"
         if direct:
             mode = "将在后台按会话 ID 核对" if auto_switch(cfg) else "请在对应实例打开此会话，可最小化"
-        return "准备中断", f"已达阈值。{mode}，中断并确认压缩后将继续任务。"
+        return "准备中断", f"{mode}，中断并确认压缩后将继续任务。"
     if st["pending_compact"]:
         return "等待确认", "检测到压缩命令，等待结果。"
     if st["busy"] and st["stop_used"]:
@@ -2111,6 +1795,7 @@ def print_status(states, names, cfg):
         say(f"{s['thread_id']:36} {s['asst']:5} {s['resp']:5} {s['compacted']:4} {busy:5} {phase:8} "
             f"{s['model'] or '-'} | {name} | {s['cwd'] or ''}")
         status, hint = session_status(s, cfg, names)
+        say(f"  {policy.threshold_summary(s, cfg)}")
         say(f"  {status}  {hint}")
         if policy.has_tokens(s) and policy.capacity(s, cfg) not in hint:
             say(f"  {policy.capacity(s, cfg)}")
@@ -2118,6 +1803,13 @@ def print_status(states, names, cfg):
 
 
 _lock_handle = None
+_profile_lock = None
+
+
+def profile_lock_path():
+    # The same CODEX_HOME may be monitored from a source checkout or any portable directory.
+    # Never unlink this file. All participants must lock the same file even across restarts.
+    return os.path.join(CODEX_DIR, ".codex-auto-compact.lock")
 
 
 def try_lock(path, create=True):
@@ -2152,11 +1844,9 @@ def owns_monitor():
     return _lock_handle is not None
 
 
-def monitor_running():
-    if _lock_handle is not None:
-        return True
+def lock_held(path):
     try:
-        lock = try_lock(LOCK_FILE, create=False)
+        lock = try_lock(path, create=False)
     except FileNotFoundError:
         return False
     if lock is None:
@@ -2165,12 +1855,31 @@ def monitor_running():
     return False
 
 
+def monitor_running():
+    """Only a monitor in this installation is addressable by its local stop file."""
+    return owns_monitor() or lock_held(LOCK_FILE)
+
+
+def monitor_elsewhere():
+    return not monitor_running() and lock_held(profile_lock_path())
+
+
 def acquire_lock():
-    global _lock_handle
-    if _lock_handle is not None:
+    global _lock_handle, _profile_lock
+    if owns_monitor():
         return False
-    _lock_handle = try_lock(LOCK_FILE)
-    return _lock_handle is not None
+    local = try_lock(LOCK_FILE)
+    if local is None:
+        return False
+    try:
+        account = try_lock(profile_lock_path())
+        if account is None:
+            return False
+        _lock_handle, _profile_lock = local, account
+        return True
+    finally:
+        if _lock_handle is not local:
+            local.close()
 
 
 def publish_config(args):
@@ -2194,7 +1903,8 @@ def running_config():
         values.setdefault("resume_after_compact", False)  # 旧面板正在运行时仍可只读查看。
         values.setdefault("switch_threads", False)
         values.setdefault("allow_mouse_move", False)
-        for key in ("threshold_mode", "context_percent", "urgent_percent", "reserve_tokens", "min_turn_responses",
+        values.setdefault("threshold_mode", "count")  # Older running monitors used counts exclusively.
+        for key in ("context_percent", "urgent_percent", "reserve_tokens", "min_turn_responses",
                     "tool_grace", "workspace_recovery", "progress_timeout", "native_workers", "compact_subagents",
                     "alert_after", "notify", "doctor", "metrics", "json", "since_version", "since",
                     "set_native_limit", "remove_native_limit", "response_headroom"):
@@ -2212,23 +1922,33 @@ def running_config():
     return None if config_error(args) else args
 
 
-def release_lock():
-    global _lock_handle
-    if _lock_handle is None:
-        return
-    _lock_handle.close()
+def close_local_lock(handle):
+    handle.close()
     # Windows 上已打开的文件不能删除，另一进程抢先获取锁时会保留该文件。
     if os.name == "nt":
         try:
             os.remove(LOCK_FILE)
         except OSError:
             pass
-    _lock_handle = None
+
+
+def release_lock():
+    global _lock_handle, _profile_lock
+    if _lock_handle is None:
+        return
+    try:
+        close_local_lock(_lock_handle)
+    finally:
+        _profile_lock.close()
+        _lock_handle = _profile_lock = None
 
 
 def request_stop():
-    if acquire_lock():
-        release_lock()
+    # Do not send a stop signal to another installation or wait on its profile lock.
+    if not monitor_running():
+        if monitor_elsewhere():
+            say("当前账号由其他目录监控，请在原面板停止。当前目录未发送停止信号。")
+            return 1
         say("Auto Compact is not running.")
         return 0
     say("Stopping Auto Compact...")
@@ -2236,11 +1956,12 @@ def request_stop():
     while time.monotonic() < deadline:
         Path(STOP_FILE).touch()
         time.sleep(0.25)
-        if acquire_lock():
+        local = try_lock(LOCK_FILE)
+        if local is not None:
             try:
                 Path(STOP_FILE).unlink(missing_ok=True)
             finally:
-                release_lock()
+                close_local_lock(local)
             say("Auto Compact stopped.")
             return 0
     say("Stop requested, still waiting for the monitor to exit.")
@@ -2344,7 +2065,8 @@ def parse_args(argv=None):
 
 
 def run_monitor(args, on_scan=None, cancel=None, refresh=None, retry_requests=None):
-    Path(STOP_FILE).unlink(missing_ok=True)
+    if not args.dry_run:
+        Path(STOP_FILE).unlink(missing_ok=True)
     migration = []
     states = load_states(migration)
     if args.dry_run or args.trigger == "none":
@@ -2370,7 +2092,7 @@ def run_monitor(args, on_scan=None, cancel=None, refresh=None, retry_requests=No
     failed = False
 
     def stopping():
-        return os.path.exists(STOP_FILE) or (cancel is not None and cancel.is_set())
+        return (not args.dry_run and os.path.exists(STOP_FILE)) or (cancel is not None and cancel.is_set())
 
     while not stopping():
         before = {path: st.copy() for path, st in states.items()}
@@ -2431,7 +2153,7 @@ def main(argv=None, on_scan=None, cancel=None, refresh=None, retry_requests=None
                   "native_connected": loaded is not None, "loaded_threads": len(loaded or ()),
                   "native_limit": native_limit, "native_config": configured, "uia_available": ui_available(),
                   "cdp_ready": bool(endpoint and cdp_compact.cdp_status(endpoint)["ok"]),
-                  "monitor_running": monitor_running()}
+                  "monitor_running": monitor_running(), "monitor_elsewhere": monitor_elsewhere()}
         say(json.dumps(checks) if args.json else chr(10).join(f"{k} = {v}" for k, v in checks.items()))
         return int(not checks["sessions"])
     if args.set_native_limit is not None or args.remove_native_limit:
@@ -2447,6 +2169,9 @@ def main(argv=None, on_scan=None, cancel=None, refresh=None, retry_requests=None
             say(f"配置未更新。{exc}")
             return 1
     if args.stop:
+        if args.dry_run:
+            say("模拟模式，未请求停止监控。")
+            return 0
         return request_stop()
     if not os.path.isdir(SESSIONS):
         say(f"Codex sessions directory not found: {SESSIONS}")
@@ -2468,7 +2193,12 @@ def main(argv=None, on_scan=None, cancel=None, refresh=None, retry_requests=None
         active, failed = scan_once(load_states(), args, names, act=False)
         print_status(active, names, args)
         return 1 if failed else 0
-    if args.dry_run and args.once:
+    if args.dry_run and not args.once:
+        try:
+            return run_monitor(args, on_scan=on_scan, cancel=cancel, refresh=refresh)
+        except KeyboardInterrupt:
+            return 0
+    if args.dry_run:
         states = load_states()
         for st in states.values():
             st["dry_logged"] = False
@@ -2478,7 +2208,10 @@ def main(argv=None, on_scan=None, cancel=None, refresh=None, retry_requests=None
         say("缺少 uia_compact.ps1 或 Windows PowerShell。可使用 --trigger none 仅计数。")
         return 1
     if not acquire_lock():
-        say(f"another auto_compact.py is already running ({LOCK_FILE})")
+        if monitor_elsewhere():
+            say("Auto Compact already running for this CODEX_HOME. 当前账号已由其他目录监控。")
+        else:
+            say(f"another auto_compact.py is already running ({LOCK_FILE})")
         return 1
     try:
         publish_config(args)

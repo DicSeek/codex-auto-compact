@@ -35,4 +35,7 @@ jobs:
       - name: Check state transitions
         run: python -X utf8 test_state.py
       - name: Build and check the Windows ZIP
-        run: python -X utf8 tools/build_release.py
+        run: |
+          python -X utf8 tools/build_release.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -X utf8 tools/verify_release.py --source-only

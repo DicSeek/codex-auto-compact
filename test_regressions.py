@@ -356,7 +356,8 @@ Write-Output 'PASS draft, attachments, navigation, cleanup, menu matches'
     def test_duplicate_monitor_crash_recovery_and_fast_stop(self):
         shutil.copy2(ac.__file__, self.root / "auto_compact.py")
         shutil.copy2(ac.cdp_compact.__file__, self.root / "cdp_compact.py")
-        for name in ("codex_profile.py", "app_server.py", "compact_policy.py", "monitor_health.py", "native_config.py"):
+        for name in ("codex_profile.py", "app_version.py", "app_server.py", "compact_policy.py", "rollout_events.py",
+                     "monitor_health.py", "native_config.py"):
             shutil.copy2(Path(ac.HERE) / name, self.root / name)
         command = [sys.executable, "-X", "utf8", "auto_compact.py"]
         stop = command + ["--stop"]

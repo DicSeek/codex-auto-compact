@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 LINE = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] ([A-Z-]+)\b(.*)")
-THREAD = re.compile(r"\bthread=([a-f0-9-]{36})\b", re.I)
+THREAD = re.compile(r"\bthread=([a-f0-9-]{36})\b", re.IGNORECASE)
 BLOCK = re.compile(r"\b(?:action=\w+\s+)?([A-Z][A-Z-]+)(?:\s|$)")
 
 
@@ -22,7 +22,7 @@ def summary(log_path, *, since_version="", since=""):
     resume_waits = []
     for filename in (str(log_path) + ".1", log_path):
         try:
-            src = Path(filename).open(encoding="utf-8-sig", errors="replace")
+            src = Path(filename).open(encoding="utf-8-sig", errors="replace")  # noqa: SIM115 - context entered below
         except FileNotFoundError:
             continue
         except OSError:
@@ -106,11 +106,15 @@ def summary(log_path, *, since_version="", since=""):
                     counts["resume_requested"] += 1
                 elif event == "RESUME-DELIVERED":
                     counts["delivered"] += 1
+                elif event == "RESUME-UNCONFIRMED":
+                    counts["delivery_unconfirmed"] += 1
                 elif event == "RESUMED":
                     key = "execution_observed" if version.startswith("2.") or "实际执行" in body else "legacy_resumed"
                     counts[key] += 1
                 elif event == "PROGRESS" and "status=evidence" in body:
                     counts["evidence"] += 1
+                elif event == "PROGRESS" and "status=review" in body:
+                    counts["review"] += 1
                 elif event == "URGENT":
                     counts["urgent"] += 1
                 elif event in ("ALERT", "READ-ERROR"):
@@ -121,7 +125,7 @@ def summary(log_path, *, since_version="", since=""):
     result = {key: sum(day[key] for day in days.values()) for key in keys}
     result.update({key: counts[key] for key in ("interrupt_requested", "interrupted", "resume_requested", "delivered",
                                                "legacy_resumed", "execution_observed", "evidence", "urgent",
-                                               "manual_holds", "unattributed_compactions")})
+                                               "delivery_unconfirmed", "review", "manual_holds", "unattributed_compactions")})
     result.update(success_percent=round(100 * result["confirmed"] / result["requests"], 2) if result["requests"] else None,
                   mean_seconds=round(sum(durations) / len(durations), 2) if durations else None,
                   max_seconds=max(durations, default=None), max_handoff_seconds=max(resume_waits, default=None),
@@ -140,7 +144,8 @@ def describe(stats):
             f"平均耗时 {fmt('mean_seconds', ' 秒')}    最长 {fmt('max_seconds', ' 秒')}",
             f"失败 {stats['failed']}    结果不明 {stats['unconfirmed']}    待确认 {stats['pending']}",
             f"已确认中断 {stats['interrupted']} / {stats['interrupt_requested']}    紧急提醒 {stats['urgent']}",
-            f"已送达 {stats['delivered']}    已执行 {stats['execution_observed']}    有结果证据 {stats['evidence']}",
+            f"请求接续 {stats['resume_requested']}    已送达 {stats['delivered']}    未匹配送达 {stats['delivery_unconfirmed']}",
+            f"已执行 {stats['execution_observed']}    有结果证据 {stats['evidence']}    需核对 {stats['review']}",
             f"旧版接续记录 {stats['legacy_resumed']}    交接压缩最长 {fmt('max_handoff_seconds', ' 秒')}",
             f"阻塞记录 {stats['blocked_records']} 条    读取异常 {stats['read_errors']}    告警 {stats['alerts']}",
             "阻塞复查可能重复。确认率分母包括失败、待确认和结果不明的请求。"]

@@ -6,15 +6,21 @@
 
 这是独立的社区工具，与 OpenAI 没有官方隶属关系。使用 Python 标准库和 Windows 自带组件，无需安装第三方 pip 包。桌面界面和继续指令目前使用中文。
 
-![面板示例，当前会话计数为 64/80，另一个会话正在等待压缩](docs/panel.png)
+![面板示例，虚构会话展示当前压缩条件](docs/panel.png)
 
-*图中会话均为虚构示例。计数取上次压缩以来助手消息数和模型响应数中的较大值。一次用户提问可能产生多次响应。*
+*图中会话均为虚构示例。仅次数模式取上次压缩以来助手消息数和模型响应数中的较大值。一次用户提问可能产生多次响应。*
 
-## v2.0.0 免安装版
+## v2.0.1 免安装版
 
 完整解压 Windows x64 便携包，在可写目录双击 `CodexAutoCompact.exe`，核对账号和设置后点击「启动监控」。加 `--start` 可直接开始。请保留整个 `_internal` 目录。首次启用前无需重启 Codex 或更改全局配置。
 
 自动模式使用最近一次上报的上下文用量，默认达到 80% 触发，92% 紧急提醒。独立响应次数保护默认为 90 和 95 次。无可靠用量时回退至计数阈值。工具未返回、处于审批或初始响应阶段时会暂缓中断。面板区分指令送达、实际执行和结果证据，仍需复核外部操作。
+
+旧设置缺少 `threshold_mode` 时继续按原来的次数判断。新安装默认选择自动模式。自动模式下，即使上下文只用到 20%，模型已经响应 90 次也会触发次数保护。面板同时显示两项用量、保护线、紧急线和实际命中的条件。
+
+接续检查点现在使用单行文本。旧版窗口写入的换行形式也能核对。回执超时后只观察原会话，匹配后可继续跟踪，不会自动重发。接续中任一工具失败都会保留到回合结束，稍后的成功不会消除失败。原生压缩中断后，面板可按原任务类型重试，提交前还会核对服务实例、会话和回合。
+
+新版按 `CODEX_HOME` 使用跨目录锁 `.codex-auto-compact.lock`。其他目录的新版面板仅预览，停止命令只针对本目录。锁在进程退出后由系统释放，空文件可以保留。旧版没有此保护，升级前请关闭旧监控。运行 `--dry-run --stop` 只显示模拟提示。
 
 ## 源码版第一次使用
 
@@ -93,8 +99,22 @@ python -X utf8 test_state.py
 python -X utf8 tools/build_release.py
 # Windows x64 便携包和源码包，使用装有 PyInstaller 6.22.3 的 Python 3.13 构建环境
 python -X utf8 tools/build_portable.py
+python -X utf8 tools/verify_release.py
+# 需要同步本机交付目录时，指定目录会收到版本包、校验清单和中文名源码包
+python -X utf8 tools/verify_release.py --mirror D:\YourReleaseDirectory
 ```
 
-[Windows 自动测试](https://github.com/DicSeek/codex-auto-compact/actions/workflows/windows.yml)会检查离线用例、状态机和打包流程。打包脚本按固定清单生成 `dist/Codex-Auto-Compact-Windows.zip` 和 `dist/SHA256SUMS.txt`。用 `Get-FileHash .\Codex-Auto-Compact-Windows.zip -Algorithm SHA256` 可核对下载文件。
+[Windows 自动测试](https://github.com/DicSeek/codex-auto-compact/actions/workflows/windows.yml)会检查离线用例、状态机和源码包。发布时先提交改动，构建脚本从 `app_version.py` 读取版本并检查说明文件。便携构建在 `dist/v版本号/` 生成两个 ZIP、`SHA256SUMS.txt` 和含本地提交号的 `RELEASE.json`，同时更新 `dist/` 的固定名称源码包。可用 `Get-FileHash .\Codex-Auto-Compact-Windows.zip -Algorithm SHA256` 核对下载文件。旧版子目录仅供回退。
+
+### 隔离稳定性测试
+
+以下命令使用临时目录和合成会话。第一项按真实时间持续扫描，第二项推进 30 天模拟时间，覆盖断连、回执丢失、分段写入、读盘恢复和工具失败。需要单独验证真实本机服务与模拟模型时，可设置 `$env:AUTO_COMPACT_NATIVE_TEST='1'` 后运行 `python -X utf8 -m unittest test_native_integration -v`。请使用较短的临时目录，以便创建本地控制套接字。
+
+```powershell
+$env:CAC_SOAK_SECONDS='1800'
+$env:CAC_STRESS_THREADS='128'
+$env:CAC_STRESS_WAVES='12'
+python -X utf8 -m unittest test_endurance -v
+```
 
 [MIT License](LICENSE) © 2026 DicSeek

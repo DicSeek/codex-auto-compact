@@ -81,8 +81,10 @@ def load_settings():
         return DEFAULTS.copy()
     if isinstance(data, dict):
         data.pop("cdp_port", None)
+        # New installs use DEFAULTS. Old panels had only a response threshold.
+        data.setdefault("threshold_mode", "count")
         for key in ("resume_after_compact", "switch_threads", "allow_mouse_move", "context_percent", "urgent_percent",
-                    "threshold_mode", "trigger", "native_workers", "workspace_recovery", "compact_subagents", "notify"):
+                    "trigger", "native_workers", "workspace_recovery", "compact_subagents", "notify"):
             data.setdefault(key, DEFAULTS[key])
     options(data)
     return data
@@ -142,6 +144,9 @@ def rows_for(active, names, cfg):
             "urgent": bool(st["read_error"] or st["verification"] == "review" or st["resume_stage"] == "manual"
                            or not ac.is_subagent(st) and ac.policy.reached(st, cfg) and not st["skip_history"]),
             "ratio": ac.policy.ratio(st), "capacity": ac.policy.capacity(st, cfg), "basis": ac.policy.basis(st, cfg),
+            "thresholds": ac.policy.threshold_summary(st, cfg), "reason": ac.policy.trigger_reason(st, cfg),
+            "hits": ac.policy.threshold_hits(st, cfg), "protection": ac.policy.protection_line(cfg),
+            "threshold": cfg.threshold, "urgent_percent": cfg.urgent_percent, "hard_cap": cfg.hard_cap,
             "target": cfg.context_percent, "pending": len(st["pending_calls"]) + len(st["pending_events"]),
             "results": st["verify_progress"], "verification": st["verification"],
             "todo": len(set(st["checkpoint_todo"]) - set(st["plan_done"])),
@@ -185,7 +190,8 @@ def worker(events, values, cancel=None, visible=None, external_config=None, refr
                 raise OSError("缺少 uia_compact.ps1 或 Windows PowerShell，请检查安装或选用仅计数。")
             result = ac.main(args, on_scan=publish, cancel=cancel, refresh=refresh, retry_requests=retry_requests)
             if result and not ac.monitor_running():
-                error = "监控已退出，请检查日志和文件夹写入权限。"
+                error = ("当前账号已由其他目录监控，本面板仅预览。" if ac.monitor_elsewhere()
+                         else "监控已退出，请检查日志和文件夹写入权限。")
     except Exception as exc:  # noqa: BLE001 - 线程出口要把异常交还给面板
         error = str(exc)
         if cancel is not None:
@@ -221,6 +227,7 @@ class Panel:
         self.preview_states = {}
         self.cancel = None
         self.external_config = None
+        self.elsewhere = False
         self.stopping_external = False
         self.previewing = self.external = self.closing = self.restart = False
         self.error = self.warning = ""
@@ -317,12 +324,18 @@ class Panel:
         self.count.grid(row=0, column=1, sticky="e", padx=(p(12), 0))
         self.progress = ttk.Progressbar(hero, maximum=100)
         self.progress.grid(row=1, column=0, columnspan=2, sticky="ew", pady=p(10))
+        self.thresholds = self.label(hero, "", 9, MUTED, justify="left", wraplength=p(560))
+        self.thresholds.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, p(4)))
         self.hint = self.label(hero, "", 10, INK, justify="left", wraplength=p(560))
-        self.hint.grid(row=2, column=0, columnspan=2, sticky="ew")
+        self.hint.grid(row=3, column=0, columnspan=2, sticky="ew")
         self.retry_btn = self.button(hero, "重试压缩并继续", self.retry_menu)
-        self.retry_btn.grid(row=3, column=0, columnspan=2, sticky="w", pady=(p(8), 0))
+        self.retry_btn.grid(row=4, column=0, columnspan=2, sticky="w", pady=(p(8), 0))
         self.retry_btn.grid_remove()
-        hero.bind("<Configure>", lambda e: self.hint.configure(wraplength=max(p(160), e.width - p(44))))
+        def wrap_summary(event):
+            for label in (self.hint, self.thresholds):
+                label.configure(wraplength=max(p(160), event.width - p(44)))
+
+        hero.bind("<Configure>", wrap_summary)
 
         tools = tk.Frame(root, bg=PAPER)
         tools.grid(row=2, sticky="ew", padx=p(25), pady=(p(19), p(9)))
@@ -445,7 +458,7 @@ class Panel:
         if not row:
             return
         messagebox.showinfo("会话详情", f"{row['name']}\n\n{row['status']} · {row['hint']}\n\n"
-                            f"助手消息 {row['asst']} 次    模型响应 {row['resp']} 次\n"
+                            f"{row['thresholds']}\n助手消息 {row['asst']} 次    模型响应 {row['resp']} 次\n"
                             f"当前计数 {row['count']} 次    已压缩 {row['comp']} 次\n"
                             f"{row['capacity']}\n等待工具事件 {row['pending']}    接续结果 {row['results']}    待核计划 {row['todo']}\n"
                             f"模型    {row['model']}\n会话 ID    {tid}", parent=self.root)
@@ -463,19 +476,24 @@ class Panel:
             if row["invalid"]:
                 hint = f"已跳过 {row['invalid']} 行损坏记录。" + hint
             self.fit_title()
-            if row["basis"] == "tokens":
-                label = f"{row['ratio']:.1f}% / {row['target']}%"
-                value = row["ratio"]
-                if row["capacity"] not in hint:
-                    hint = row["capacity"] + "。" + hint
+            self.thresholds.configure(text=row["thresholds"])
+            if "limit" in row["hits"]:
+                label, value = "会话已达上限", 100
+            elif "protection" in row["hits"]:
+                label, value = f"响应 {row['resp']} / {row['protection']} 次", 100
+            elif row["basis"] == "tokens":
+                label = f"上下文 {row['ratio']:.1f}% / {row['target']}%"
+                value = 100 if row["hits"] else row["ratio"] * 100 / row["target"]
             elif row["basis"] == "missing":
                 label, value = "等待用量", 0
             else:
-                label, value = f"{row['count']} / {threshold} 次", row["count"] * 100 / threshold
+                label = f"计数 {row['count']} / {row['threshold']} 次"
+                value = row["count"] * 100 / row["threshold"]
             self.count.configure(text=label, fg=AMBER if row["urgent"] else GREEN)
             self.progress.configure(value=min(100, value))
             self.hint.configure(text=hint)
         else:
+            self.thresholds.configure(text="")
             self.focus_name.configure(text="等待会话记录" if self.last_refresh else "正在读取会话…")
             self.count.configure(text=f"阈值 {threshold}", fg=GREEN)
             self.progress.configure(value=0)
@@ -516,17 +534,21 @@ class Panel:
         elif self.external:
             cfg = self.external_config
             status = "外部监控 · 仅计数" if cfg and (cfg.dry_run or cfg.trigger == "none") else "已有监控在运行"
+        elif self.elsewhere:
+            status = "其他目录正在监控"
         elif owned:
             status = "仅计数中" if self.values["count_only"] else "正在监控"
         else:
             status = "监控未启动"
         self.badge.configure(text="●  " + status, fg=GREEN if running else MUTED)
         self.toggle_btn.configure(text="停止监控" if running else "启动监控",
-                                  state="disabled" if self.stopping() else "normal")
+                                  state="disabled" if self.stopping() or self.elsewhere else "normal")
         self.settings_btn.configure(state="disabled" if self.stopping() or self.external else "normal")
         if self.external:
             tip = ("外部监控按其启动参数运行。关闭此面板不影响它。" if self.external_config
                    else "暂时无法读取外部监控参数，当前按面板设置预览。")
+        elif self.elsewhere:
+            tip = "当前账号已在其他目录运行。此处仅预览，请到原面板停止监控。"
         elif owned:
             tip = "最小化可继续监控，关闭面板会停止监控。"
             if self.values["resume_after_compact"] and not self.values["count_only"]:
@@ -754,7 +776,7 @@ class Panel:
         return True
 
     def start(self):
-        if self.cancel is not None or self.external or self.closing or self.stopping_external:
+        if self.cancel is not None or self.external or self.elsewhere or self.closing or self.stopping_external:
             return
         if self.settings_invalid:
             self.settings()
@@ -801,6 +823,7 @@ class Panel:
     def refresh_external(self):
         previous = self.external
         self.external = self.cancel is None and ac.monitor_running()
+        self.elsewhere = self.cancel is None and not self.external and ac.monitor_elsewhere()
         self.external_config = ac.running_config() if self.external else None
         if previous != self.external:
             self.preview_states = {}
