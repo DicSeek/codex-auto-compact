@@ -108,6 +108,84 @@ class HandoffTests(IsolatedMonitor):
                   rec("response_item", type="message", role="assistant", thread_id="other"))
         self.assertFalse(self.st["resume_confirmed"])
 
+    def test_structured_desktop_and_mcp_failures_are_retained(self):
+        for output in ([{"type": "input_text", "text": "Script failed\nWall time 0.1 seconds\nOutput:"},
+                        {"type": "input_text", "text": "Script error: fixture"}],
+                       [{"type": "input_text", "text": "Exit code: 1\nOutput: write failed"}],
+                       [{"type": "input_text", "text": "Script completed\nOutput:"},
+                        {"type": "input_text", "text": '{"exit_code":1,"output":""}'}],
+                       {"result": {"isError": True}}, {"result": {"Err": "denied"}},
+                       {"result": {"Ok": {"isError": True}}}):
+            with self.subTest(output=output):
+                st = self.st.copy()
+                for row in (started(), msg("user", self.message),
+                            rec("response_item", type="custom_tool_call", call_id="bad", name="exec", input="test"),
+                            rec("response_item", type="custom_tool_call_output", call_id="bad", output=output),
+                            *tool("good", "ok", "list_dir"), complete()):
+                    ac.apply(st, row)
+                self.assertEqual(st["verify_reason"], "TOOL-UNVERIFIED")
+                self.assertEqual(st["verify_progress"], 1)
+
+    def test_quoted_failure_in_a_successful_file_read_is_not_a_failed_script(self):
+        output = [{"type": "input_text", "text": "Script completed\nWall time 0.2 seconds\nOutput:"},
+                  {"type": "input_text", "text": "Here are examples of Script failed and Exit code: 1"}]
+        self.scan(started(), msg("user", self.message), *tool("read", output, "read_file"), complete())
+        self.assertEqual(self.st["verification"], "evidence")
+
+    def test_end_of_verified_turn_not_lost_to_the_next_turn_in_the_same_scan(self):
+        self.scan(started(), msg("user", self.message), *tool("job", "ok"), complete(),
+                  event("task_started", "next"), msg("user", "separate request"), USAGE)
+        report = monitor_health.summary(ac.LOG_FILE)
+        self.assertEqual([report[k] for k in ("delivered", "execution_observed", "evidence")], [1, 1, 1])
+        self.assertFalse(self.st["verification"])
+        self.scan(event("task_complete", "next"))
+        self.assertEqual(monitor_health.summary(ac.LOG_FILE)["evidence"], 1)
+
+    def test_failed_turn_logged_even_when_followed_by_successful_turn_in_same_scan(self):
+        self.scan(started(), msg("user", self.message), *tool("write", {"exit_code": 1}), complete(),
+                  event("task_started", "next"), *tool("read", "ok", "list_dir"), event("task_complete", "next"))
+        report = monitor_health.summary(ac.LOG_FILE)
+        self.assertEqual((report["review"], report["evidence"]), (1, 0))
+
+    def test_old_monitor_cache_rechecks_active_turn_only_to_saved_cursor(self):
+        self.scan(started(), msg("user", self.message), *tool("bad", {"exit_code": 1}),
+                  *tool("read", "ok", "list_dir"))
+        self.st.pop("receipt_pending")  # v2.0.0 cache, with the old last-result-wins bug
+        self.st.pop("turn_tool_failed")
+        self.st["verify_failed"] = False
+        self.assertTrue(ac.save_states({str(self.path): self.st}))
+        self.add(complete())
+        saved = ac.load_states()[str(self.path)]
+        self.assertTrue(saved["verify_failed"])
+        self.assertTrue(saved["busy"])
+        self.assertEqual(saved["offset"], self.st["offset"])
+        ac.advance(saved)
+        self.assertEqual(saved["verify_reason"], "TOOL-UNVERIFIED")
+
+    def test_dry_scan_cannot_confirm_live_delivery_in_health_log(self):
+        self.assertTrue(ac.save_states({str(self.path): self.st}))
+        before = Path(ac.LOG_FILE).read_bytes()
+        self.assertEqual(ac.main(["--dry-run", "--once"]), 0)
+        self.assertEqual(Path(ac.LOG_FILE).read_bytes(), before)
+        self.add(started(), msg("user", self.message), *tool("good", "ok"), complete())
+        self.assertEqual(ac.main(["--dry-run", "--once"]), 0)
+        self.assertEqual(monitor_health.summary(ac.LOG_FILE)["delivered"], 0)
+        self.scan()
+        self.assertEqual(monitor_health.summary(ac.LOG_FILE)["delivered"], 1)
+
+    def test_live_failure_remains_visible_after_later_success(self):
+        self.scan(started(), msg("user", self.message), *tool("bad", {"exit_code": 1}), *tool("read", "ok"))
+        status, _ = ac.session_status(self.st, self.cfg, self.names)
+        self.assertEqual(status, "请核对进度")
+        self.assertTrue(policy.tracking(self.st))
+
+    def test_damaged_records_never_prove_success(self):
+        self.scan(started(), msg("user", self.message), *tool("read", "ok"))
+        with self.path.open("ab") as stream:
+            stream.write(b"{truncated\n")
+        self.scan(complete())
+        self.assertEqual(self.st["verify_reason"], "TOOL-UNVERIFIED")
+
     def test_late_receipt_after_timeout_only_observes_the_original_send(self):
         self.st["resume_at"] -= 65
         self.assertEqual(self.scan()["resume_stage"], "manual")

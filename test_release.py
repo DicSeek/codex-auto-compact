@@ -34,6 +34,19 @@ class ReleaseTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "Commit source"):
             source.revision()
 
+    def test_mixed_install_rejects_stale_or_missing_runtime_modules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for name in source.FILES:
+                (folder / name).write_bytes(source.payload(name))
+            verify.verify_installed_sources(folder)
+            (folder / "rollout_events.py").write_bytes(b"stale")
+            with self.assertRaisesRegex(ValueError, "rollout_events.py"):
+                verify.verify_installed_sources(folder)
+            (folder / "app_version.py").unlink()
+            with self.assertRaisesRegex(ValueError, "app_version.py"):
+                verify.verify_installed_sources(folder)
+
     def test_source_reproducible_rejects_wrong_revision_tamper_and_local_data(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(source, "revision", return_value="f" * 40), \
                 contextlib.redirect_stdout(io.StringIO()):

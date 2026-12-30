@@ -16,6 +16,7 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from queue import Empty
@@ -159,6 +160,7 @@ WINDOW_WAIT = {"NOT-ON-SCREEN", "MINIMIZED", "HOME-SCREEN", "NO-FOREGROUND", "NO
 USER_TRIGGERS = {"composer", "resume_interrupted_task", "goal", "app_tool_create_thread", "app_tool_send_message"}
 CYCLE_STAGES = {"stopping", "compacting", "confirming", "resuming", "sent", "manual"}
 CYCLE_TIMEOUT = 900
+_simulating = ContextVar("simulating", default=False)
 
 
 def say(message):
@@ -173,6 +175,11 @@ def say(message):
 
 def log(msg):
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+    # Keep the documented WOULD-COMPACT trace. A simulated START, STOP, hold or alert must
+    # never enter the live monitor's history or affect its health counters.
+    if _simulating.get() and not msg.startswith("WOULD-COMPACT "):
+        say("模拟 " + line)
+        return
     try:
         if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) >= LOG_LIMIT:
             try:
@@ -193,7 +200,7 @@ def tail_hash(stream, offset):
     return hashlib.blake2s(stream.read(length), digest_size=16).hexdigest()
 
 
-def read_records(work, stream, end, stopping=None):
+def read_records(work, stream, end, stopping=None, *, outcome=None):
     """只读到指定字节位置，缓存升级和正常增量读取共用相同的回放边界。"""
     stream.seek(work["offset"])
     last_check = work["offset"]
@@ -211,12 +218,19 @@ def read_records(work, stream, end, stopping=None):
             # 单条损坏记录不能卡住其后的 task_complete 和 compacted。
             work["invalid_lines"] += 1
             rec = None
+        previous = work["verification"]
         apply(work, rec)
+        if (outcome is not None and previous != work["verification"]
+                and work["verification"] in ("review", "evidence")):
+            # The next turn in this same read can clear the panel's current status. Preserve the
+            # completed observation for logging only after the full snapshot has been accepted.
+            for key in ("verification", "verify_progress", "verify_reason", "verify_user_seen", "resume_confirmed"):
+                outcome[key] = work[key]
         work["offset"] += len(raw)
     return True
 
 
-def advance(st, stopping=None):
+def advance(st, stopping=None, *, outcome=None):
     """以一次文件快照为界。读完整轮再提交，异常时不留下半更新的游标。"""
     path = st["path"]
     stat = os.stat(path)
@@ -233,7 +247,7 @@ def advance(st, stopping=None):
         if changed or replay:
             work = new_state(path)
             offset = 0
-        if not read_records(work, stream, stat.st_size, stopping):
+        if not read_records(work, stream, stat.st_size, stopping, outcome=None if changed or replay else outcome):
             return False
         work["tail_hash"] = tail_hash(stream, work["offset"])
         work["file_id"] = stat.st_ino
@@ -333,12 +347,20 @@ def load_states(migration=None):
         if "stop_used" not in saved and st["resume_turn"] and st["resume_window"] == st["compacted"]:
             # 旧版已中断或结果待核对，升级后也只允许在下一次真实压缩后再次中断。
             st["stop_used"] = True
-        if saved.get("state_version") != 2 or (st["busy"] and any(k not in saved for k in (
+        # v2.0.0 could erase an earlier failure. Recheck only an active, bound verification,
+        # never reissue the action and never consume records newer than the saved cursor.
+        recheck = ("receipt_pending" not in saved and policy.tracking(st) and st["busy"] and st["verify_started"]
+                   and st["verify_turn"] and st["verify_turn"] == st["turn_id"])
+        if recheck and migration is not None:
+            migration.append(True)
+        if recheck or saved.get("state_version") != 2 or (st["busy"] and any(k not in saved for k in (
                 "turn_trigger", "last_event_ns", "turn_tools", "pending_calls", "turn_messages"))):
             # Reconstruct evidence only through the saved cursor. Never consume a later abort or confirmation.
             replay = new_state(path)
             st["turn_tools_known"] = False
             st["state_version"] = 1
+            if recheck:
+                st["verify_failed"] = True  # An unreadable old cursor cannot prove success.
             try:
                 with open(path, "rb") as stream:
                     read_records(replay, stream, min(st["offset"], os.fstat(stream.fileno()).st_size))
@@ -355,8 +377,12 @@ def load_states(migration=None):
                                 "context_window", "context_tokens", "token_source", "usage_tag", "token_gap",
                                 "pending_calls", "pending_events", "tool_uncertain", "last_tool_ns", "last_tool_offset",
                                 "tool_results", "tool_history", "plan_todo", "plan_done", "plan_total", "request_marks",
-                                "waiting_user", "workspace_signal", "last_claim"):
+                                "turn_tool_failed", "waiting_user", "workspace_signal", "last_claim"):
                         st[key] = replay[key]
+                    if recheck:
+                        st["verify_failed"] = bool(saved.get("verify_failed") or replay["turn_tool_failed"]
+                                                   or replay["invalid_lines"])
+                        st["verify_progress"] = min(st["verify_progress"], replay["tool_results"])
                     st["turn_tools_known"] = not replay["invalid_lines"]
                     st["state_version"] = 2
             st["workspace_turn"] = ""
@@ -1423,8 +1449,9 @@ def run_native_batch(states, ready, cfg, counts, stopping):
     return not save_states(states) or failed
 
 
-def record_transition(st, previous, stage, known, was_confirmed, verification, fired_at, waiting):
+def record_transition(st, previous, stage, known, was_confirmed, verification, fired_at, waiting, outcome=None):
     tid = st["thread_id"]
+    observed = outcome or st
     if known and st["compacted"] > previous:
         elapsed = f" elapsed={max(0, time.time() - fired_at):.3f}" if fired_at else ""
         log(f"COMPACTED thread={tid}{elapsed} 已确认压缩，开始重新计数")
@@ -1432,17 +1459,17 @@ def record_transition(st, previous, stage, known, was_confirmed, verification, f
         log(f"COMPACT-ABORTED thread={tid} 压缩已中断，等待新任务或人工重试")
     if stage == "stopping" and st["resume_stage"] == "compacting":
         log(f"INTERRUPTED thread={tid} 已确认原任务中断，准备压缩")
-    elif waiting and st["verify_user_seen"]:
+    elif waiting and observed["verify_user_seen"]:
         log(f"RESUME-DELIVERED thread={tid} 已确认继续指令或目标状态")
     elif waiting and not awaiting_receipt(st):
         log(f"RESUME-UNCONFIRMED thread={tid} reason={st['delivery_issue'] or 'NO-MATCH'} 未匹配本次接续，不重发")
     elif stage and not st["resume_stage"]:
         log(f"RESUME-END thread={tid} stage={stage} 已有新进展，取消待执行动作")
-    if not was_confirmed and st["resume_confirmed"] and st["verify_user_seen"]:
+    if not was_confirmed and observed["resume_confirmed"] and observed["verify_user_seen"]:
         log(f"RESUMED thread={tid} 已确认接续回合实际执行")
-    if st["verification"] != verification and st["verification"] in ("progress", "evidence", "review"):
-        log(f"PROGRESS thread={tid} status={st['verification']} results={st['verify_progress']} "
-            f"reason={st['verify_reason'] or '-'}")
+    if observed["verification"] != verification and observed["verification"] in ("progress", "evidence", "review"):
+        log(f"PROGRESS thread={tid} status={observed['verification']} results={observed['verify_progress']} "
+            f"reason={observed['verify_reason'] or '-'}")
 
 
 def scan_once(states, cfg, names=None, act=True, persist=False, cancel=None, retry_requests=None):
@@ -1477,7 +1504,11 @@ def scan_once(states, cfg, names=None, act=True, persist=False, cancel=None, ret
             waiting = awaiting_receipt(st)
             confirmed, verification, fired_at = st["resume_confirmed"], st["verification"], st["fired_at"]
             old_offset, old_file = st["offset"], st["file_id"]
-            advance(st, stopping if act else None)
+            outcome = {}
+            if act and not cfg.dry_run and (waiting or policy.tracking(st)):
+                advance(st, stopping, outcome=outcome)
+            else:
+                advance(st, stopping if act else None)
             if stopping():
                 return None, bool(errors)
             st.update(read_error="", read_error_at=0.0)
@@ -1489,7 +1520,8 @@ def scan_once(states, cfg, names=None, act=True, persist=False, cancel=None, ret
                     and time.time() - activity_ns(st) / 1e9 > 300):
                 st["skip_history"] = True
             if act:
-                record_transition(st, previous, stage, known, confirmed, verification, fired_at, waiting)
+                if not cfg.dry_run:
+                    record_transition(st, previous, stage, known, confirmed, verification, fired_at, waiting, outcome)
                 decide(st, cfg, names, ready)
             healthy.append(st)
         except Exception as exc:  # noqa: BLE001 - Isolate malformed rollout extensions per thread.
@@ -1666,6 +1698,8 @@ def _session_status(st, cfg, names, now=None):
         if guard:
             return BLOCKED_LABELS[guard], HINTS[guard]
         if policy.verifying(st) and not cycle_action(st, cfg):
+            if st["verify_failed"]:
+                return "请核对进度", "本回合已有工具失败或结果无法核实。监控会继续跟踪，后续成功不会清除这条记录。"
             if st["verification"] == "delivered":
                 return "已送达待执行", "尚未确认新回合执行。监控会持续核对，不会重发指令。"
             if st["verification"] == "executing":
@@ -2193,17 +2227,20 @@ def main(argv=None, on_scan=None, cancel=None, refresh=None, retry_requests=None
         active, failed = scan_once(load_states(), args, names, act=False)
         print_status(active, names, args)
         return 1 if failed else 0
-    if args.dry_run and not args.once:
+    if args.dry_run:
+        token = _simulating.set(True)
         try:
-            return run_monitor(args, on_scan=on_scan, cancel=cancel, refresh=refresh)
+            if not args.once:
+                return run_monitor(args, on_scan=on_scan, cancel=cancel, refresh=refresh)
+            states = load_states()
+            for st in states.values():
+                st["dry_logged"] = False
+            _, failed = scan_once(states, args)
+            return 1 if failed else 0
         except KeyboardInterrupt:
             return 0
-    if args.dry_run:
-        states = load_states()
-        for st in states.values():
-            st["dry_logged"] = False
-        _, failed = scan_once(states, args)
-        return 1 if failed else 0
+        finally:
+            _simulating.reset(token)
     if args.trigger == "ui" and not args.dry_run and not args.once and not ui_available():
         say("缺少 uia_compact.ps1 或 Windows PowerShell。可使用 --trigger none 仅计数。")
         return 1

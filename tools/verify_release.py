@@ -44,7 +44,17 @@ def verify_portable(path, installed=None):
 def verify(folder, commit, *, installed=None):
     check_metadata(folder, commit, (source.NAME, source.PORTABLE))
     source.verify_source(folder / source.NAME)
+    if installed and (installed / "auto_compact.py").exists():
+        verify_installed_sources(installed)
     return verify_portable(folder / source.PORTABLE, installed)
+
+
+def verify_installed_sources(installed):
+    """Mixed source/portable upgrades must leave every unpacked runtime file at the same revision."""
+    for name in source.FILES:
+        path = installed / name
+        if not path.is_file() or path.is_symlink() or path.read_bytes() != source.payload(name):
+            raise ValueError(f"Installed source does not match release: {name}")
 
 
 def atomic_copy(path, dest):

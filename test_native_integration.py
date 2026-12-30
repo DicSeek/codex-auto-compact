@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import app_server
 import auto_compact as ac
+import monitor_health
 
 
 class LocalModel(BaseHTTPRequestHandler):
@@ -102,25 +103,10 @@ enabled = false
         # Keep background Git refreshes out of the fixture and its cleanup path.
         env.update(GIT_ALLOW_PROTOCOL="file", GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1",
                    GIT_CONFIG_GLOBAL=os.devnull, HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1")
-        exe = app_server.codex_binary() if os.name == "nt" else shutil.which("codex")
-        self.assertTrue(exe)
-        server = subprocess.Popen([exe, "app-server", "--listen", "unix://"], cwd=root, env=env,
-                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        def close_server():
-            model.unblock.set()
-            # Let the app server finish writing its rollout and releasing its watchers.
-            time.sleep(0.5)
-            if server.poll() is None:
-                server.terminate()
-            server.wait(timeout=8)
-
-        self.addCleanup(close_server)
-        for _ in range(150):
-            if app_server.control_path(home).exists() or server.poll() is not None:
-                break
-            time.sleep(0.05)
-        self.assertTrue(app_server.control_path(home).exists())
+        self.exe = app_server.codex_binary() if os.name == "nt" else shutil.which("codex")
+        self.assertTrue(self.exe)
+        self.env = env
+        self.launch_isolated_server()
         isolated = patch.multiple(ac, CODEX_DIR=str(home), SESSIONS=str(home / "sessions"), STATE_FILE=str(root / "state.json"),
                                   LOCK_FILE=str(root / "daemon.lock"), STOP_FILE=str(root / "daemon.stop"),
                                   LOG_FILE=str(root / "offline.log"), PROFILE=ac.profile_for(home))
@@ -129,7 +115,50 @@ enabled = false
         self.assertTrue(ac.acquire_lock())
         self.addCleanup(ac.release_lock)
 
+    def launch_isolated_server(self):
+        self.assertEqual(Path(self.env["CODEX_HOME"]), self.root / "home")
+        self.server = subprocess.Popen([self.exe, "app-server", "--listen", "unix://"], cwd=self.root, env=self.env,
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.addCleanup(self.close_isolated_server, self.server)
+        deadline = time.monotonic() + 10
+        while app_server.probe(self.home) is None:
+            self.assertIsNone(self.server.poll())
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+
+    def close_isolated_server(self, server):
+        if server.poll() is None:
+            self.model.unblock.set()
+            time.sleep(0.5)  # Allow the test process to finish flushing its rollout.
+            server.terminate()
+        server.wait(timeout=8)
+
     def test_native_interrupt_compact_resume_and_check_plan_across_restarts(self):
+        self.exercise_cycle(lose_reply=False)
+
+    def test_lost_resume_reply_then_isolated_server_restart_reads_proof_without_resending(self):
+        self.exercise_cycle(lose_reply=True)
+
+    def exercise_cycle(self, *, lose_reply):
+        original = app_server.execute
+        actions = []
+
+        def execute(home, st, action, *args, **kwargs):
+            if Path(home) != self.home:
+                raise AssertionError("unexpected profile")
+            actions.append(action)
+            reply = original(home, st, action, *args, **kwargs)
+            if lose_reply and action == "Resume" and reply.code == "RESUME-REQUESTED":
+                raise TimeoutError("discard the successful reply before the monitor receives it")
+            return reply
+
+        isolated = patch.object(app_server, "execute", side_effect=execute)
+        isolated.start()
+        self.addCleanup(isolated.stop)
+        block_ui = patch.object(ac, "run_ui", side_effect=AssertionError("no desktop actions in a native test"))
+        blocked = block_ui.start()
+        self.addCleanup(block_ui.stop)
         with app_server.Client(self.home, timeout=40) as owner:
             self.assertEqual(owner.loaded(), set())
             thread = owner.rpc("thread/start", {"cwd": str(self.root), "model": "compact-local", "modelProvider": "fixture",
@@ -140,7 +169,7 @@ enabled = false
             owner.rpc("turn/start", {"threadId": tid, "input": [{"type": "text", "text": "offline test"}]})
             self.assertTrue(self.model.waiting.wait(6))
             cfg = ac.parse_args(["--trigger", "auto", "--resume-after-compact", "--threshold-mode", "count",
-                                 "--threshold", "1", "--tool-grace", "0", "--thread", tid])
+                                 "--threshold", "1", "--tool-grace", "0", "--idle-seconds", "120", "--thread", tid])
             stages = []
             deadline = time.monotonic() + 16
             while True:
@@ -157,15 +186,49 @@ enabled = false
                 if failed or st["verification"] in ("evidence", "review") or time.monotonic() > deadline:
                     break
                 time.sleep(0.08)
-            self.assertEqual(stages, ["stopping", "confirming", "sent", ""], st)
-            self.assertEqual(st["compacted"], 1)
-            self.assertTrue(st["resume_confirmed"])
-            self.assertEqual(st["verification"], "evidence", st)
-            self.assertEqual(len(st["checkpoint_todo"]), 1)
-            self.assertEqual(st["plan_done"], st["checkpoint_todo"])
-            self.assertEqual(self.model.requests, 5)
-            log = Path(ac.LOG_FILE).read_text(encoding="utf8")
-            for key in ("INTERRUPT-REQUESTED", "INTERRUPTED", "FIRED", "COMPACTED", "RESUME-REQUESTED", "RESUMED"):
-                self.assertEqual(log.count(f"] {key} thread="), 1)
-            self.assertNotIn("offline test", Path(ac.STATE_FILE).read_text(encoding="utf8"))
+            if lose_reply:
+                self.assertTrue(failed)
+                self.assertEqual(stages, ["stopping", "confirming", "manual"])
+                self.assertTrue(st["receipt_pending"])
+                self.assertEqual(st["last_failure"], "ACTION-UNCERTAIN")
+                # Observe the temporary file on a copy, keeping the monitor's saved cursor untouched.
+                probe = st.copy()
+                while probe["verification"] != "evidence":
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.08)
+                    ac.advance(probe)
+            else:
+                self.assertEqual(stages, ["stopping", "confirming", "sent", ""], st)
+
+        if lose_reply:
+            first = app_server.instance_key(self.home)
+            self.close_isolated_server(self.server)
+            self.assertIsNone(app_server.probe(self.home))
+            self.launch_isolated_server()
+            self.assertNotEqual(app_server.instance_key(self.home), first)
+            for _ in range(3):
+                states = ac.load_states()
+                active, failed = ac.scan_once(states, cfg, {}, persist=True)
+                self.assertFalse(failed)
+                self.assertTrue(ac.save_states(states))
+                st = next(iter(active.values()))
+        self.assertEqual(actions, ["Stop", "Compact", "Resume"])
+        self.assertEqual(st["compacted"], 1)
+        self.assertTrue(st["resume_confirmed"])
+        self.assertEqual(st["verification"], "evidence", st)
+        self.assertEqual(len(st["checkpoint_todo"]), 1)
+        self.assertEqual(st["plan_done"], st["checkpoint_todo"])
+        self.assertEqual(self.model.requests, 5)
+        log = Path(ac.LOG_FILE).read_text(encoding="utf8")
+        sent = "RESUME-HOLD" if lose_reply else "RESUME-REQUESTED"
+        for key in ("INTERRUPT-REQUESTED", "INTERRUPTED", "FIRED", "COMPACTED", sent, "RESUME-DELIVERED", "RESUMED"):
+            self.assertEqual(log.count(f"] {key} thread="), 1)
+        self.assertEqual(log.count("status=evidence"), 1)
+        stats = monitor_health.summary(ac.LOG_FILE)
+        self.assertEqual(stats["resume_requested"] + stats["resume_uncertain"], 1)
+        self.assertEqual(stats["delivered"], 1)
+        self.assertEqual(stats["execution_observed"], 1)
+        self.assertEqual(stats["evidence"], 1)
+        self.assertNotIn("offline test", Path(ac.STATE_FILE).read_text(encoding="utf8"))
+        blocked.assert_not_called()
 

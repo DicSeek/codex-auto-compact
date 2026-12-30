@@ -25,6 +25,10 @@ class ProfileLockTests(IsolatedMonitor):
         lock.assert_not_called()
         save.assert_not_called()
         self.assertEqual(stop.read_bytes(), b"requested")
+        messages = Path(ac.LOG_FILE).read_text(encoding="utf8")
+        self.assertIn("WOULD-COMPACT", messages)
+        self.assertNotIn("] START", messages)
+        self.assertNotIn("] STOP", messages)
         self.ui.assert_not_called()
 
     def test_failed_profile_lock_releases_local_lock(self):

@@ -86,6 +86,9 @@ def summary(log_path, *, since_version="", since=""):
                     handoffs.discard(tid)
                 elif event in ("RESUME-HOLD", "COMPACT-ABORTED"):
                     counts["manual_holds"] += 1
+                    if re.search(r"\baction=Resume(?:Goal)? code=(?:ACTION-UNCERTAIN|SCRIPT-TIMEOUT)\b", body):
+                        # A late matching rollout can still prove delivery, even without a positive reply.
+                        counts["resume_uncertain"] += 1
                     if tid in pending:
                         key = "failed" if event == "COMPACT-ABORTED" else "unconfirmed"
                         days[pending.pop(tid)[0]][key] += 1
@@ -125,7 +128,8 @@ def summary(log_path, *, since_version="", since=""):
     result = {key: sum(day[key] for day in days.values()) for key in keys}
     result.update({key: counts[key] for key in ("interrupt_requested", "interrupted", "resume_requested", "delivered",
                                                "legacy_resumed", "execution_observed", "evidence", "urgent",
-                                               "delivery_unconfirmed", "review", "manual_holds", "unattributed_compactions")})
+                                               "resume_uncertain", "delivery_unconfirmed", "review", "manual_holds",
+                                               "unattributed_compactions")})
     result.update(success_percent=round(100 * result["confirmed"] / result["requests"], 2) if result["requests"] else None,
                   mean_seconds=round(sum(durations) / len(durations), 2) if durations else None,
                   max_seconds=max(durations, default=None), max_handoff_seconds=max(resume_waits, default=None),
@@ -144,7 +148,8 @@ def describe(stats):
             f"平均耗时 {fmt('mean_seconds', ' 秒')}    最长 {fmt('max_seconds', ' 秒')}",
             f"失败 {stats['failed']}    结果不明 {stats['unconfirmed']}    待确认 {stats['pending']}",
             f"已确认中断 {stats['interrupted']} / {stats['interrupt_requested']}    紧急提醒 {stats['urgent']}",
-            f"请求接续 {stats['resume_requested']}    已送达 {stats['delivered']}    未匹配送达 {stats['delivery_unconfirmed']}",
+            f"请求接续 {stats['resume_requested']}    提交时结果不明 {stats['resume_uncertain']}",
+            f"已送达 {stats['delivered']}    未匹配送达 {stats['delivery_unconfirmed']}",
             f"已执行 {stats['execution_observed']}    有结果证据 {stats['evidence']}    需核对 {stats['review']}",
             f"旧版接续记录 {stats['legacy_resumed']}    交接压缩最长 {fmt('max_handoff_seconds', ' 秒')}",
             f"阻塞记录 {stats['blocked_records']} 条    读取异常 {stats['read_errors']}    告警 {stats['alerts']}",

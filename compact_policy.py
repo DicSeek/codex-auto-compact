@@ -32,6 +32,7 @@ def fields():
     return {
         "context_window": 0, "context_tokens": 0, "token_source": "", "token_gap": 0, "usage_tag": "",
         "turn_token_events": 0, "turn_messages": 0, "turn_start_count": 0, "turn_limit": False,
+        "turn_tool_failed": False,
         "last_turn_id": "", "goal_created": 0, "pending_calls": [], "pending_events": [], "tool_uncertain": False,
         "last_tool_ns": 0, "last_tool_offset": 0, "tool_results": 0, "tool_history": [], "waiting_user": False,
         "plan_todo": [], "plan_done": [], "plan_total": 0, "request_marks": [], "last_claim": False,
@@ -228,7 +229,7 @@ def capacity(st, cfg):
 def start_turn(st):
     st.update(turn_messages=0, turn_token_events=0, turn_start_count=max(st["asst"], st["resp"]), turn_limit=False,
               pending_calls=[], pending_events=[], tool_uncertain=False, last_tool_ns=0, last_tool_offset=0,
-              tool_results=0, tool_history=[], waiting_user=False, plan_todo=[], plan_done=[], plan_total=0,
+              tool_results=0, tool_history=[], turn_tool_failed=False, waiting_user=False, plan_todo=[], plan_done=[], plan_total=0,
               request_marks=[], last_claim=False, workspace_signal="", workspace_ended_ns=0, skip_history=False)
 
 
@@ -292,15 +293,51 @@ def plan(st, steps):
     st.update(plan_total=len(steps), plan_done=done, plan_todo=todo)
 
 
-def failed_result(item):
-    """Only use explicit failure fields. A later successful call cannot repair a different call."""
+def failure_fields(item):
     if not isinstance(item, dict):
         return False
     status = item.get("status")
     return bool((isinstance(status, str) and status.lower() in FAILED)
                 or item.get("success") is False or item.get("ok") is False
-                or item.get("error") or item.get("is_error") or item.get("isError")
+                or item.get("error") or item.get("is_error") or item.get("isError") or "Err" in item
                 or any(item.get(key) not in (None, 0, "0") for key in ("exit_code", "exitCode", "returncode")))
+
+
+def failed_result(item):
+    """Read only the protocol envelopes, never arbitrary tool arguments or returned file contents."""
+    if not isinstance(item, dict):
+        return False
+    result = item.get("result")
+    return (failure_fields(item) or failure_fields(item.get("metadata")) or failure_fields(result)
+            or failure_fields(item.get("Ok")) or isinstance(result, dict) and failure_fields(result.get("Ok")))
+
+
+def output_records(output):
+    """The desktop can return a list of text parts, starting with a separate execution header."""
+    parts = output if isinstance(output, list) else [output]
+    for part in parts:
+        if isinstance(part, dict):
+            yield part
+            if part.get("type") not in ("input_text", "text", "output_text"):
+                continue
+            part = part.get("text")
+        if not isinstance(part, str):
+            continue
+        if len(part) <= 100000 and part.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(part)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                if isinstance(parsed, dict):
+                    yield parsed
+                continue
+        # A source listing may itself contain examples of failures. Inspect header lines only.
+        header = part[:512].split("\nOutput:", 1)[0]
+        if header.startswith("Script failed") or any(EXIT_FAILURE.match(line) for line in header.splitlines()[:5]):
+            yield {"success": False}
+        if re.search(r"^Process running with session ID [0-9]+", header, re.MULTILINE):
+            yield {"status": "running"}
 
 
 def tool_call(st, p, stamp):
@@ -350,20 +387,14 @@ def tool_output(st, p, stamp):
     st["pending_calls"] = [x for x in st["pending_calls"] if x != row]
     st.update(last_tool_ns=stamp, last_tool_offset=st["offset"])
     output = p.get("output")
-    obj = output
-    if isinstance(output, str) and len(output) <= 100000 and output.lstrip().startswith("{"):
-        try:
-            obj = json.loads(output)
-        except (ValueError, RecursionError):
-            pass
-    obj = obj if isinstance(obj, dict) else {}
-    if (obj.get("session_id") is not None or obj.get("status") in ("in_progress", "running", "pending")
-            or isinstance(output, str) and re.search(r"Process running with session ID \d+", output)):
-        # A detached subprocess can outlive the parent tool response. Wait for a real turn boundary.
-        st["tool_uncertain"] = True
-        return False
-    if (output is None or failed_result(p) or failed_result(obj) or failed_result(obj.get("metadata"))
-            or isinstance(output, str) and EXIT_FAILURE.search(output)):
+    failed = output is None or failed_result(p)
+    for obj in output_records(output):
+        if obj.get("session_id") is not None or obj.get("status") in ("in_progress", "running", "pending"):
+            # A detached subprocess can outlive the parent tool response. Wait for a real turn boundary.
+            st["tool_uncertain"] = True
+            return False
+        failed |= failed_result(obj)
+    if failed:
         return False
     sig = row.partition(":")[2]
     if sig:
@@ -377,7 +408,7 @@ def tool_event(st, p, stamp):
     kind = p.get("type", "")
     item = p.get("item")
     if kind in ("item_started", "item_completed") and isinstance(item, dict):
-        if item.get("type") not in TOOL_ITEMS:
+        if not isinstance(item.get("type"), str) or item["type"] not in TOOL_ITEMS:
             return
         start = kind == "item_started"
         ident = item.get("id")
@@ -404,7 +435,7 @@ def tool_event(st, p, stamp):
     else:
         st["pending_events"] = [x for x in st["pending_events"] if x != key]
         # These events can mirror a response_item. Count successes only on paired outputs.
-        if failed_result(p) or failed_result(item) or failed_result(p.get("result")):
+        if failed_result(p) or failed_result(item):
             progress(st, stamp, failed=True)
 
 
@@ -496,6 +527,9 @@ def review(st, reason):
 
 
 def progress(st, stamp, *, result=False, failed=False):
+    if failed and st["busy"]:
+        # Also tracked on a plain replay, so upgrades can recover a failure hidden by v2.0.0.
+        st["turn_tool_failed"] = True
     if not tracking(st) or not st["busy"] or not st["verify_started"] or st["turn_id"] != st["verify_turn"]:
         return
     st.update(resume_confirmed=True, verify_activity_ns=max(stamp, st["verify_activity_ns"]), verify_at=time.time(),
@@ -515,7 +549,8 @@ def finish_verification(st, aborted=False):
         review(st, "RESUME-ABORTED")
     elif st["verify_repeat"]:
         review(st, "REPEATED-TOOL")
-    elif st["verify_failed"] or st["pending_calls"] or st["pending_events"] or st["tool_uncertain"]:
+    elif (st["verify_failed"] or st["pending_calls"] or st["pending_events"] or st["tool_uncertain"]
+          or st["invalid_lines"] or st["identity_conflict"]):
         review(st, "TOOL-UNVERIFIED")
     elif unverified or st["plan_todo"]:
         review(st, "PLAN-INCOMPLETE")
