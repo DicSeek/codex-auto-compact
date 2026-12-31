@@ -86,6 +86,8 @@ HINTS = {
     "NATIVE-WAITING": "原生服务报告任务正在等待审批或用户输入",
     "NATIVE-STALE": "服务端最新回合与日志不一致，等待同步",
     "TOOL-PENDING": "工具仍有未配对的调用或执行事件，等待结果",
+    "TOOL-RUNNING": "后台进程尚无对应退出记录，全部退出并稳定后会重新检查压缩条件",
+    "TOOL-YIELD": "最近一次脚本只返回了部分结果，等待后续工具结果",
     "TOOL-UNKNOWN": "无法确定工具或后台进程已完成，等待回合结束",
     "TOOL-GRACE": "工具刚返回，等待执行记录稳定",
     "TURN-NEW": "新任务或用户补充要求后尚无足够响应，暂不中断",
@@ -136,6 +138,7 @@ BLOCKED_LABELS = {
     "NATIVE-UNAVAILABLE": "原生连接不可用", "NATIVE-NOT-LOADED": "原服务未加载",
     "NATIVE-WAITING": "等待用户操作", "NATIVE-STALE": "等待原生同步", "NATIVE-INCOMPATIBLE": "原生校验失败",
     "TOOL-PENDING": "等待工具返回", "TOOL-UNKNOWN": "等待工具结束", "TOOL-GRACE": "工具刚返回",
+    "TOOL-RUNNING": "等待后台进程", "TOOL-YIELD": "等待脚本结果",
     "USER-WAIT": "等待用户操作", "TURN-NEW": "保护新任务",
     "NO-GOAL-BUTTON": "等待恢复目标",
     "CDP-UNAVAILABLE": "后台直连不可用", "CDP-IDENTITY": "核对会话中",
@@ -351,9 +354,13 @@ def load_states(migration=None):
         # never reissue the action and never consume records newer than the saved cursor.
         recheck = ("receipt_pending" not in saved and policy.tracking(st) and st["busy"] and st["verify_started"]
                    and st["verify_turn"] and st["verify_turn"] == st["turn_id"])
-        if recheck and migration is not None:
+        # Older monitors latched a running command as unknown for the whole turn.
+        # Rebuild its poll bindings without touching reservations or advancing the cursor.
+        recheck_tools = st["busy"] and any(k not in saved for k in (
+            "running_sessions", "tool_polls", "exited_sessions", "last_tool_yielded"))
+        if (recheck or recheck_tools) and migration is not None:
             migration.append(True)
-        if recheck or saved.get("state_version") != 2 or (st["busy"] and any(k not in saved for k in (
+        if recheck or recheck_tools or saved.get("state_version") != 2 or (st["busy"] and any(k not in saved for k in (
                 "turn_trigger", "last_event_ns", "turn_tools", "pending_calls", "turn_messages"))):
             # Reconstruct evidence only through the saved cursor. Never consume a later abort or confirmation.
             replay = new_state(path)
@@ -376,6 +383,7 @@ def load_states(migration=None):
                                 "last_turn_id", "turn_start_count", "turn_messages", "turn_token_events",
                                 "context_window", "context_tokens", "token_source", "usage_tag", "token_gap",
                                 "pending_calls", "pending_events", "tool_uncertain", "last_tool_ns", "last_tool_offset",
+                                "running_sessions", "tool_polls", "exited_sessions", "last_tool_yielded",
                                 "tool_results", "tool_history", "plan_todo", "plan_done", "plan_total", "request_marks",
                                 "turn_tool_failed", "waiting_user", "workspace_signal", "last_claim"):
                         st[key] = replay[key]
@@ -1310,7 +1318,11 @@ def decide(st, cfg, names, ready=None):
     if not policy.reached(st, cfg):
         st["wait_since"] = 0.0
         return
-    st["wait_since"] = st["wait_since"] or now
+    if not st["wait_since"]:
+        st["wait_since"] = now
+        guard = policy.tool_guard(st, cfg, now)
+        if guard:
+            log(f"THRESHOLD-WAIT thread={tid} turns={count} code={guard} {HINTS[guard]}")
     if st["identity_conflict"]:
         if now >= st["next_try_at"]:
             fire(st, cfg, names, "ID-MISMATCH")

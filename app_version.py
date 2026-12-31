@@ -1,3 +1,3 @@
 """Single version for the panel, local service handshake and Windows release artifacts."""
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"

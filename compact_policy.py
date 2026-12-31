@@ -34,6 +34,7 @@ def fields():
         "turn_token_events": 0, "turn_messages": 0, "turn_start_count": 0, "turn_limit": False,
         "turn_tool_failed": False,
         "last_turn_id": "", "goal_created": 0, "pending_calls": [], "pending_events": [], "tool_uncertain": False,
+        "running_sessions": [], "tool_polls": [], "exited_sessions": [], "last_tool_yielded": False,
         "last_tool_ns": 0, "last_tool_offset": 0, "tool_results": 0, "tool_history": [], "waiting_user": False,
         "plan_todo": [], "plan_done": [], "plan_total": 0, "request_marks": [], "last_claim": False,
         "workspace_signal": "", "workspace_ended_ns": 0, "skip_history": False,
@@ -53,6 +54,8 @@ def valid_cache(saved):
         if isinstance(value, list):
             values = saved.get(key, [])
             pattern = r"[0-9a-f]{32}:(?:[0-9a-f]{32})?" if key == "pending_calls" else r"[0-9a-f]{32}"
+            if key == "tool_polls":
+                pattern = r"[0-9a-f]{32}:(?:exec|wait|exec_command|write_stdin):(?:[0-9a-f]{32})?"
             if (not isinstance(values, list) or len(values) > MAX_PENDING
                     or any(not isinstance(x, str) or not re.fullmatch(pattern, x) for x in values)):
                 return False
@@ -229,6 +232,7 @@ def capacity(st, cfg):
 def start_turn(st):
     st.update(turn_messages=0, turn_token_events=0, turn_start_count=max(st["asst"], st["resp"]), turn_limit=False,
               pending_calls=[], pending_events=[], tool_uncertain=False, last_tool_ns=0, last_tool_offset=0,
+              running_sessions=[], tool_polls=[], exited_sessions=[], last_tool_yielded=False,
               tool_results=0, tool_history=[], turn_tool_failed=False, waiting_user=False, plan_todo=[], plan_done=[], plan_total=0,
               request_marks=[], last_claim=False, workspace_signal="", workspace_ended_ns=0, skip_history=False)
 
@@ -336,8 +340,61 @@ def output_records(output):
         header = part[:512].split("\nOutput:", 1)[0]
         if header.startswith("Script failed") or any(EXIT_FAILURE.match(line) for line in header.splitlines()[:5]):
             yield {"success": False}
-        if re.search(r"^Process running with session ID [0-9]+", header, re.MULTILINE):
-            yield {"status": "running"}
+        running = re.search(r"^Process running with session ID ([0-9]+)\b", header, re.MULTILINE)
+        if running:
+            yield {"status": "running", "session_id": running[1]}
+        exited = re.search(r"^Process exited with code ([+-]?[0-9]{1,10})\s*$", header, re.MULTILINE)
+        if exited:
+            yield {"exit_code": int(exited[1])}
+
+
+def session_key(value):
+    if type(value) in (int, str) and re.fullmatch(r"[1-9][0-9]{0,15}", str(value)):
+        return digest("process:" + str(value))
+    return ""
+
+
+def record_exit(st, key, stamp):
+    # CommandExecution can finish before wait returns an earlier process snapshot.
+    # Remember terminal IDs in this turn only. A new launch supersedes the old ID.
+    if key in st["running_sessions"]:
+        st["running_sessions"] = [x for x in st["running_sessions"] if x != key]
+        st.update(last_tool_ns=stamp, last_tool_offset=st["offset"])
+    if key and key not in st["exited_sessions"]:
+        st["exited_sessions"] = (st["exited_sessions"] + [key])[-MAX_PENDING:]
+
+
+def command_sessions(st, payload, stamp):
+    """Only explicit state changes count. An absent or pruned row is not an exit."""
+    state = payload.get("state")
+    commands = state.get("command_sessions") if isinstance(state, dict) else None
+    rows = commands.get("sessions") if isinstance(commands, dict) else None
+    if not isinstance(rows, dict):
+        return
+    for ident, row in rows.items():
+        key = session_key(ident)
+        if not key or not isinstance(row, dict) or session_key(row.get("session_id", ident)) != key:
+            continue
+        if row.get("status") == "Exited":
+            record_exit(st, key, stamp)
+        elif row.get("status") == "Running" and key in st["exited_sessions"]:
+            st["exited_sessions"] = [x for x in st["exited_sessions"] if x != key]
+
+
+def bind_tool(st, key, name, args):
+    # Bind direct polls by their structured argument. Desktop scripts are opaque:
+    # only process events can resolve them, never a different command's exit code.
+    if name not in ("exec_command", "write_stdin", "exec", "wait"):
+        return
+    target = ""
+    if name == "write_stdin":
+        try:
+            body = json.loads(args) if isinstance(args, str) else args
+        except (ValueError, RecursionError):
+            body = None
+        if isinstance(body, dict):
+            target = session_key(body.get("session_id"))
+    st["tool_polls"] = st["tool_polls"] + [f"{key}:{name}:{target}"]
 
 
 def tool_call(st, p, stamp):
@@ -371,11 +428,13 @@ def tool_call(st, p, stamp):
     data = args if isinstance(args, str) else json.dumps(args, sort_keys=True)
     sig = digest(name + "\n" + data) if data and name not in READ_ONLY else ""
     st["pending_calls"] = st["pending_calls"] + [key + ":" + sig]
+    bind_tool(st, key, name, args)
     if sig and tracking(st) and sig in st["checkpoint_tools"]:
         st["verify_repeat"] = True
 
 
 def tool_output(st, p, stamp):
+    """Return True for success, False for failure and None for work still in progress."""
     call_id = p.get("call_id") or p.get("id")
     if not isinstance(call_id, str) or not call_id:
         st["tool_uncertain"] = True
@@ -388,12 +447,40 @@ def tool_output(st, p, stamp):
     st.update(last_tool_ns=stamp, last_tool_offset=st["offset"])
     output = p.get("output")
     failed = output is None or failed_result(p)
+    binding = next((x for x in st["tool_polls"] if x.startswith(key + ":")), None)
+    name = target = ""
+    if binding:
+        st["tool_polls"] = [x for x in st["tool_polls"] if x != binding]
+        _, name, target = binding.split(":")
+    # A partial script response is not a safe stopping point. Unlike a process
+    # ID, a cell ID is a handle for collecting output, not a process lifetime.
+    first = output[0] if isinstance(output, list) and output else output
+    header = first.get("text") if isinstance(first, dict) else first
+    st["last_tool_yielded"] = (name in ("exec", "wait") and isinstance(header, str)
+                               and header.startswith("Script running with cell ID "))
+    running = st["last_tool_yielded"]
+    exits = 0
     for obj in output_records(output):
-        if obj.get("session_id") is not None or obj.get("status") in ("in_progress", "running", "pending"):
-            # A detached subprocess can outlive the parent tool response. Wait for a real turn boundary.
-            st["tool_uncertain"] = True
-            return False
         failed |= failed_result(obj)
+        if type(obj.get("exit_code")) is int:
+            exits += 1
+        if obj.get("session_id") is not None or obj.get("status") in ("in_progress", "running", "pending"):
+            running = True
+            process = session_key(obj.get("session_id"))
+            if not name or not process:
+                st["tool_uncertain"] = True
+            elif name == "wait" and process in st["exited_sessions"]:
+                continue  # Late delivery of a result produced before the recorded exit.
+            elif process not in st["running_sessions"]:
+                if len(st["running_sessions"]) >= MAX_PENDING:
+                    st["tool_uncertain"] = True
+                else:
+                    st["exited_sessions"] = [x for x in st["exited_sessions"] if x != process]
+                    st["running_sessions"] = st["running_sessions"] + [process]
+    if running:
+        return False if failed else None
+    if name == "write_stdin" and target in st["running_sessions"] and exits == 1:
+        record_exit(st, target, stamp)
     if failed:
         return False
     sig = row.partition(":")[2]
@@ -434,6 +521,11 @@ def tool_event(st, p, stamp):
             st["pending_events"] = st["pending_events"] + [key]
     else:
         st["pending_events"] = [x for x in st["pending_events"] if x != key]
+        if label in ("CommandExecution", "exec_command"):
+            command = item if label == "CommandExecution" else p
+            status = command.get("status")
+            if (isinstance(status, str) and status in TERMINAL) or (not status and type(command.get("exit_code")) is int):
+                record_exit(st, session_key(command.get("process_id")), stamp)
         # These events can mirror a response_item. Count successes only on paired outputs.
         if failed_result(p) or failed_result(item):
             progress(st, stamp, failed=True)
@@ -444,6 +536,10 @@ def tool_guard(st, cfg, now=None):
         return "TOOL-PENDING"
     if st["busy"] and (st["tool_uncertain"] or not st["turn_tools_known"]):
         return "TOOL-UNKNOWN"
+    if st["busy"] and st["running_sessions"]:
+        return "TOOL-RUNNING"
+    if st["busy"] and st["last_tool_yielded"]:
+        return "TOOL-YIELD"
     if st["busy"] and st["waiting_user"]:
         return "USER-WAIT"
     if st["busy"] and (st["turn_tools"] or st["last_tool_offset"]):
@@ -549,7 +645,7 @@ def finish_verification(st, aborted=False):
         review(st, "RESUME-ABORTED")
     elif st["verify_repeat"]:
         review(st, "REPEATED-TOOL")
-    elif (st["verify_failed"] or st["pending_calls"] or st["pending_events"] or st["tool_uncertain"]
+    elif (st["verify_failed"] or st["pending_calls"] or st["pending_events"] or st["tool_uncertain"] or st["running_sessions"]
           or st["invalid_lines"] or st["identity_conflict"]):
         review(st, "TOOL-UNVERIFIED")
     elif unverified or st["plan_todo"]:

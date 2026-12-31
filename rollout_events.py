@@ -236,10 +236,10 @@ def apply(st, rec):
     if not isinstance(p.get("type", ""), str):
         st["invalid_lines"] += 1
         return
-    if (t in ("event_msg", "response_item", "token_usage_record") and st["thread_id"]
+    if (t in ("event_msg", "response_item", "token_usage_record", "world_state") and st["thread_id"]
             and p.get("thread_id") and p["thread_id"] != st["thread_id"]):
         return
-    if (t in ("event_msg", "response_item") and p.get("type") not in ("task_started", "thread_goal_updated")
+    if (t in ("event_msg", "response_item", "world_state") and p.get("type") not in ("task_started", "thread_goal_updated")
             and st["turn_id"] and p.get("turn_id") and p["turn_id"] != st["turn_id"]):
         return
     stage = st["resume_stage"]
@@ -267,6 +267,8 @@ def apply(st, rec):
             parent = spawn.get("parent_thread_id")
             if isinstance(parent, str):
                 st["parent_thread_id"] = parent
+    elif t == "world_state" and st["busy"]:
+        policy.command_sessions(st, p, stamp)
     elif t == "turn_context":
         policy.set_model(st, p.get("model"))
         policy.set_window(st, p.get("model_context_window"))
@@ -299,7 +301,7 @@ def apply(st, rec):
         policy.progress(st, stamp, result=st["tool_results"] > before, failed=policy.failed_result(p))
     elif t == "response_item" and p.get("type", "").endswith("_call_output"):
         success = policy.tool_output(st, p, stamp)
-        policy.progress(st, stamp, result=success, failed=not success)
+        policy.progress(st, stamp, result=success is True, failed=success is False)
     elif t == "response_item" and p.get("type") == "message":
         role = p.get("role")
         if role == "assistant":
