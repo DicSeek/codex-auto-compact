@@ -1,4 +1,4 @@
-Codex 自动压缩 v2.0.2  |  Windows x64 免安装版
+Codex 自动压缩 v2.0.3  |  Windows x64 免安装版
 
 完整解压到可写目录，保留 _internal 文件夹、图标和 uia_compact.ps1。无需安装 Python。
 双击 CodexAutoCompact.exe 先预览。核对账号、设置后点「启动监控」。也可用 --start 直接启动。

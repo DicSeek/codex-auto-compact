@@ -348,9 +348,18 @@ _SURFACE = r"""
   const attr = 'data-app-action-sidebar-thread-';
   const sideRows = () => all('[data-app-action-sidebar-thread-row][data-app-action-sidebar-thread-id]')
     .filter(e => !e.closest('article,[data-message-id],[contenteditable=true],[data-codex-composer-root],[data-app-action-timeline-scroll]'));
-  const localRow = (e,id) => e.getAttribute(attr+'id') === 'local:'+id &&
-    e.getAttribute(attr+'host-id') === 'local' && e.getAttribute(attr+'kind') === 'local' &&
-    (!e.hasAttribute('data-sidebar-archive-thread-id') || e.getAttribute('data-sidebar-archive-thread-id') === id);
+  const localHost = e => e.getAttribute(attr+'host-id') === 'local' && e.getAttribute(attr+'kind') === 'local';
+  const localRow = (e,id) => {
+    if (!localHost(e) || !uuid.test(id)) return false;
+    const archive = 'data-sidebar-archive-thread-id', key = e.getAttribute(attr+'id') || '';
+    if (key === 'local:'+id) return !e.hasAttribute(archive) || e.getAttribute(archive) === id;
+    // Newly created threads retain their temporary row key until the app reloads.
+    // The archive ID must agree with the real destination or the visible editor.
+    const prefix = 'local:client-new-thread:';
+    if (!key.startsWith(prefix) || !uuid.test(key.slice(prefix.length)) || e.getAttribute(archive) !== id) return false;
+    return sideRows().every(row => row.getAttribute(attr+'id') !== key ||
+      (localHost(row) && row.getAttribute(archive) === id));
+  };
   const activePath = () => {
     const raw = location.pathname;
     const inputs = inputsForPage();

@@ -56,6 +56,23 @@ PAGE = r"""<!doctype html><meta charset="utf-8">
   try {
     assert(!mark.getClientRects().length && locate()===path, 'empty idle portal');
     assert(check('inspectSwitch')==='SWITCH-READY' && !clicks.length, 'idle sidebar');
+    const alias='local:client-new-thread:', archive='data-sidebar-archive-thread-id';
+    first.setAttribute(attr+'id',alias+B);
+    assert(locate()===null,'unbound new row');
+    first.setAttribute(archive,A);
+    assert(locate()===path,'new active row uses real archive id');
+    second.setAttribute(attr+'id',alias+A);second.setAttribute(archive,B);
+    assert(check('inspectSwitch')==='SWITCH-READY' && !clicks.length,'new destination');
+    second.setAttribute(attr+'host-id','remote');
+    assert(check('inspectSwitch')==='CDP-NO-TARGET','remote alias');second.setAttribute(attr+'host-id','local');
+    second.setAttribute(attr+'id',alias+B);
+    assert(locate()===null,'ambiguous client alias');
+    second.setAttribute(attr+'id',alias+'invalid');
+    assert(check('inspectSwitch')==='CDP-NO-TARGET','malformed alias');
+    first.setAttribute(attr+'id','local:'+B);
+    assert(locate()===null,'stable id conflict still blocks');
+    first.setAttribute(attr+'id','local:'+A);second.setAttribute(attr+'id','local:'+B);
+    first.removeAttribute(archive);second.removeAttribute(archive);
     let resumed=0;
     const goal=document.createElement('button');goal.textContent='恢复目标';goal.onclick=()=>resumed++;
     document.getElementById('history').onclick=()=>resumed+=10;

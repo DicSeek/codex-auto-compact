@@ -4,7 +4,7 @@
 
 Monitor long local Codex threads, select `/compact` at a configurable threshold and optionally resume interrupted work. The direct connection uses the Chrome DevTools Protocol (CDP) on loopback. It can operate while the Codex window is minimized. This is an independent community project unaffiliated with OpenAI. The panel, the continuation prompt and the workspace-error pattern are currently in Chinese.
 
-## Portable v2.0.2 for Windows x64
+## Portable v2.0.3 for Windows x64
 
 In count mode, the monitor checks for a safe interruption at 80 responses by default. It tracks each reported background process separately. After the matching exit, it checks again following the tool grace period (3 seconds by default). A partial script response or pending approval can still delay interruption, including at the urgent threshold.
 
